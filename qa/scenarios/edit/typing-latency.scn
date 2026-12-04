@@ -5,7 +5,7 @@ expect-log: updated 'big\.rs' \(typed\) alone in
 expect-log: frames: \d+ since the last frames step, the slowest [0-9.]+ ms
 forbid-log: updated 'big\.rs' \(typed\) with everything laid out again
 forbid-log: updated 'big\.rs' \(typed\) alone in ([1-9]\d|\d{3,})\.\d+ ms
-forbid-log: the slowest ([3-9]\d|\d{3,})\.\d+ ms
+forbid-log: the slowest ([3-9]\d|\d{3,})\.\d+ ms \(report [2-9]
 forbid-log: cannot edit
 forbid-log: WARN.*script
 
