@@ -4432,3 +4432,35 @@ before its text arrived kept its blank geometry until something else moved.
 
 The W1-D hardening stopped reading a project's `.npmrc` when the folder is not trusted, so a token or registry URL written there is never used. That also dropped the `@scope:registry=` lines, and packages of a private scope were then looked up on the public registry, which leaks the internal package names. Now `NpmConfig::read` always walks the project files; for an untrusted folder it only calls `hold_scopes`, which records each scope and its registry in `held`. `source()` answers `NoToken` for a held scope that has no trusted entry, so the hint shows "private registry" and nothing is contacted. Tokens, `registry=` and every other key in an untrusted file stay ignored.
 A project `.npmrc` line whose value cannot be used (a `${VAR}` it is not allowed to expand) is skipped and leaves an earlier token for the same registry in place, so a trusted project that writes `//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}` keeps using the token from the user's own file. Only the user's file may drop its own earlier token that way. The QA runner writes that user file (`user.npmrc` of the run) for `registry: on`, and `hints-menu-and-updates` trusts its folder first; trusting a folder reads its dependencies again.
+
+## Classes lens and the altered-view pill (W3-D)
+
+- **The lens is a diff without changes.** `canvas_core::lens` picks the lines a
+  card keeps (type headers, fields, methods; members marked `+ # ~ -` by
+  dialect) and folds the rest into `··· N lines ···` rows. `Repo::lensed_file`
+  builds the shown file from the symbols already found (no new analysis; only
+  the small shown text is tokenised) and `Page::sync_diff` stores it in
+  `page.diffs` as a `Diffed` whose `classes` holds a `ClassesView` with the real
+  `SourceFile`. Row mapping, clicks, folds and the minimap then work through the
+  diff code unchanged; `diff_side` and `change_rows` ignore lens entries.
+- **Putting the file back is a swap.** `Repo::put_file` swaps the real file in
+  again (no re-read, no re-analysis) and queues the reindex. Opening an editor
+  on a lensed card drops its lens entry first, so the editor sees the whole file
+  and the card stays unfolded while it is open.
+- **Bounded per sync.** Lensing runs at most `CLASSES_BUDGET` (8 ms) per
+  `sync_diff`, resumes from `classes_from` and keeps `diff_stale` set until all
+  files are done; it never sets `frame_wanted`. The log says
+  `classes lens: on, N files …` once the pass ends and `classes lens: off` when
+  it is turned off.
+- **Overlay.** `overlay::classes_marks` draws kind bars (types, methods, fields)
+  and visibility marks for at most 1500 visible rows; zoomed out it shows only
+  type names (at most 300). Both walk visible cards only.
+- **Limits.** Files a diff is showing keep the diff; a lensed file with a git
+  change loses its hunk marks while the lens is on; files where nothing is kept
+  stay whole; a multi-line signature shows its first line.
+- **The pill** (`ui/pill.rs`) sits bottom-right over the canvas, lists every
+  option that makes the canvas show less (only changed, classes lens, only
+  connected, folded diffs, hidden files, hidden relation kinds, hidden link
+  kinds), each with an x, and glows 1.5 s when one turns on. It logs
+  `altered view: <keys>` when the list changes. Search-only joins it once it
+  exists.

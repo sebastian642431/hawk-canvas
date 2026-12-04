@@ -1,0 +1,20 @@
+title: The classes lens folds every card down to its types, fields and methods, zoomed in and out, and turns off again
+folders: rust-small
+expect-log: classes lens: on, \d+ files show only their types, fields and methods
+expect-log: classes lens: off
+forbid-log: classes lens: on, 0 files
+
+wait 3000
+palette View: Classes Lens On
+wait 2000
+mark lens-far
+wait 500
+zoom 4
+wait 1200
+mark lens-near
+wait 500
+palette View: Classes Lens Off
+wait 1500
+mark lens-off
+wait 500
+quit

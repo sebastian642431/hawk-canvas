@@ -1,0 +1,25 @@
+title: The altered-view pill in the bottom-right corner lists the view options that are on, glows as one turns on, and goes away when they are off
+folders: git-diffs
+expect-log: altered view: changed
+expect-log: altered view: changed, classes
+expect-log: altered view: classes
+expect-log: altered view: nothing
+
+wait 3000
+changed on
+wait 300
+mark pill-glows
+wait 2000
+palette View: Classes Lens On
+wait 2000
+mark pill-two
+wait 500
+changed off
+wait 1500
+mark pill-one
+wait 500
+palette View: Classes Lens Off
+wait 1500
+mark pill-gone
+wait 500
+quit

@@ -3,6 +3,7 @@ pub mod deps;
 pub mod geom;
 pub mod grep;
 pub mod layout;
+pub mod lens;
 pub mod order;
 pub mod refs;
 pub mod scan;

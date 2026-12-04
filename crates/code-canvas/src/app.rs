@@ -4567,6 +4567,12 @@ impl App {
                 self.request_redraw();
             }
             Action::ShowDeleted { path, staged } => self.show_deleted(&path, staged),
+            Action::ClassesLens(on) => {
+                if let Some(page) = self.pages.get_mut(self.active) {
+                    page.set_classes(on);
+                }
+                self.request_redraw();
+            }
             Action::SetOnlyChanged(on) => {
                 if let Some(page) = self.pages.get_mut(self.active) {
                     page.only_changed = on;

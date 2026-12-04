@@ -619,6 +619,105 @@ pub fn lens_place(above: Option<&str>, line: &str, cols: u32, shown: u32) -> Len
     }
 }
 
+const MAX_CLASS_MARKS: usize = 1500;
+const MAX_TYPE_NAMES: usize = 300;
+
+fn classes_marks(page: &Page, view: View, world: &Rect, s: f32, out: &mut CanvasOverlay) {
+    use canvas_core::lens::Part;
+    let PageState::Ready(r) = &page.state else { return };
+    if !page.classes {
+        return;
+    }
+    let (layout, z) = (&r.layout, view.zoom);
+    let t = theme::get();
+    let line_px = z * LINE_H;
+    let seen = world.expand(LINE_H * 2.0);
+    let color_of = |part: Part| match part {
+        Part::Type => Some(t.tok_type),
+        Part::Method | Part::Function => Some(t.tok_function),
+        Part::Field => Some(t.tok_number),
+        Part::Fold | Part::Blank => None,
+    };
+    let (mut marks, mut names) = (0usize, 0usize);
+    for (fi, n) in visible_files(layout, world) {
+        let Some(classes) = page.classes_view(&n.rel_path) else { continue };
+        let lines = r.repo.files[fi].line_count();
+        if line_px >= 2.5 {
+            let tinted = page.git.as_ref().is_some_and(|git| git.change(&n.rel_path).is_some());
+            let size = (line_px * 0.8).round();
+            let bar = (2.0 * s / z).min(CARD_PAD * 0.5);
+            for (_, rows) in n.visible_lines(&seen, lines) {
+                for row in rows {
+                    let Some(at) = classes.rows.get(row) else { continue };
+                    if marks >= MAX_CLASS_MARKS {
+                        return;
+                    }
+                    let rects = n.line_rects(row as u32..row as u32 + 1);
+                    let Some(rect) = rects.first().copied() else { continue };
+                    let Some(color) = color_of(at.part) else {
+                        if at.part == Part::Fold && !tinted {
+                            out.under.push(RectInstance::new(rect, with_alpha(t.ui_text_dim, 0.08), 0, 0.0, 0.0));
+                        }
+                        continue;
+                    };
+                    marks += 1;
+                    if at.part == Part::Type {
+                        out.under.push(RectInstance::new(rect, with_alpha(t.tok_type, 0.07), 0, 0.0, 0.0));
+                    }
+                    let edge = Rect::new(rect.x - CARD_PAD * 0.5 - bar * 0.5, rect.y, bar, rect.h);
+                    out.over.push(RectInstance::new(edge, with_alpha(color, 0.85), 0, 0.0, 0.0));
+                    let Some(vis) = at.vis.filter(|_| line_px >= LENS_MIN_PX) else { continue };
+                    let col = at.col as u32;
+                    let cell = n.cell_rect(row as u32, col.saturating_sub(2), 1);
+                    let x = if col >= 2 { cell.x } else { cell.x - CHAR_W * 1.6 };
+                    let p = view.to_screen([x, cell.y]);
+                    out.labels.push(OwnedLabel {
+                        text: vis.mark().to_string(),
+                        left: p[0],
+                        top: p[1] + (line_px - size * 1.25) * 0.5,
+                        size,
+                        color,
+                        max_w: CHAR_W * z * 2.0,
+                        bold: true,
+                    });
+                }
+            }
+            continue;
+        }
+        let card = view.to_screen([n.rect.x, n.rect.y]);
+        let (card_w, card_h) = (n.rect.w * z, n.rect.h * z);
+        let size = (11.0 * s).round();
+        if card_w < 40.0 * s || card_h < size * 1.5 {
+            continue;
+        }
+        let mut last = f32::MIN;
+        for (row, name) in &classes.types {
+            if names >= MAX_TYPE_NAMES {
+                return;
+            }
+            let cell = n.cell_rect(*row, 0, 1);
+            if !cell.intersects(&seen) {
+                continue;
+            }
+            let top = view.to_screen([cell.x, cell.y])[1].max(last + size * 1.3);
+            if top + size > card[1] + card_h {
+                break;
+            }
+            names += 1;
+            last = top;
+            out.labels.push(OwnedLabel {
+                text: name.clone(),
+                left: card[0] + 4.0 * s,
+                top,
+                size,
+                color: t.tok_type,
+                max_w: card_w - 8.0 * s,
+                bold: true,
+            });
+        }
+    }
+}
+
 fn code_lenses(
     page: &Page,
     view: View,
@@ -1386,6 +1485,7 @@ pub fn build(
     if z * LINE_H >= LENS_MIN_PX {
         code_lenses(page, view, &world, s, ext, text, &mut out);
     }
+    classes_marks(page, view, &world, s, &mut out);
 
     let mut chips: Vec<Chip> = Vec::new();
     let mut seen_bodies = HashSet::new();
