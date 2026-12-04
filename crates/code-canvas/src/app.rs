@@ -32,6 +32,7 @@ mod disk_looks;
 mod find_bar;
 mod folder_links;
 mod github_sync;
+mod plan_cards;
 mod sharing;
 mod tabs;
 mod term_steps;
@@ -320,6 +321,7 @@ pub struct App {
     workspace: Vec<session::Known>,
     frame_all_when_read: bool,
     agents: crate::agents::Agents,
+    plans: plan_cards::Plans,
     agent_followed: Option<(u64, Option<u32>)>,
     claude_checked: Option<Instant>,
     claude_offer_due: Option<Instant>,
@@ -496,6 +498,7 @@ impl App {
             trust_asked: HashSet::new(),
             frame_all_when_read: false,
             agents: crate::agents::Agents::listen(),
+            plans: plan_cards::Plans::default(),
             agent_followed: None,
             claude_checked: None,
             claude_offer_due: Some(Instant::now() + Duration::from_secs(6)),
@@ -1341,6 +1344,7 @@ impl App {
             }
             false
         });
+        self.plan_files_changed(&batch.files);
         if batch.files.is_empty() && batch.git.is_empty() {
             return Vec::new();
         }
@@ -4451,6 +4455,7 @@ impl App {
             Action::Share(op) => self.share_op(op),
             Action::Workspace(op) => self.workspace_op(op),
             Action::Agent(op) => self.agent_op(op),
+            Action::Plan(op) => self.plan_op(op),
             Action::Account(op) => self.account_op(op),
             Action::ToggleUi => {
                 self.ui.bare = !self.ui.bare;
@@ -5578,6 +5583,7 @@ impl App {
                 None => log::warn!("script: no canvas is shown yet"),
             },
             Step::Trust => self.apply(Action::TrustFolders),
+            Step::Plan(said) => self.script_plan(&said),
             Step::Churn => self.script_churn(),
             Step::Quit => self.exit_requested = true,
         }
@@ -5700,6 +5706,7 @@ impl App {
             self.settle_changed_under();
         }
         busy |= self.poll_agents();
+        self.poll_plan();
         if self.claude_offer_due.is_some_and(|due| due <= Instant::now()) {
             self.claude_offer_due = None;
             self.offer_claude();
@@ -6308,6 +6315,7 @@ impl App {
         self.paint_grammars();
         self.share_view();
         self.agents_view();
+        self.plan_view();
         self.know_folders();
         self.ui.workspace = self.workspace_rows();
         let mut travelling = false;
@@ -6523,7 +6531,8 @@ impl App {
                         page.curves_dirty = true;
                     }
                     if page.curves_dirty || self.curves_for != Some(page.id) {
-                        let curves = overlay::build_curves(page, &filters, &self.ui.deps, s);
+                        let mut curves = overlay::build_curves(page, &filters, &self.ui.deps, s);
+                        curves.extend(self.plans.curves(&page.root, s));
                         g.renderer.set_curves(&g.device, &g.queue, &curves);
                         page.curves_dirty = false;
                         self.curves_for = Some(page.id);

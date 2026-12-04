@@ -2510,6 +2510,64 @@ app's own tokenizer does not know (`Lang::Plain`), or every language with
 - `RelFilters`: outgoing calls start at opacity 0.45, being usually the noisiest
   kind.
 
+### crates/code-canvas/src/plan.rs, app/plan_cards.rs, ui/plan.rs
+
+Plan cards: a graph of tasks for the user's own assistants (Claude Code or
+Codex, whichever CLI is on PATH), drawn as cards on the canvas left of the
+folder's files.
+
+- **The file is the plan.** `.hawk/plan.json` in the folder: `{"tasks": [...]}`,
+  each task with `id`, `title`, `prompt` (the title is asked when empty),
+  `assistant` (`claude` or `codex`, left out when `claude`), `parent`,
+  `depends_on` and `status` (`waiting`, `working`, `needs_you`, `done`). It can
+  be written by hand; the watcher reloads it. `Plan::tidy` makes any file whole:
+  missing or doubled ids get `t<n>`, an unknown assistant becomes `claude`, a
+  task waiting for itself or doubled waits are dropped, at most `MOST` (200)
+  tasks. A file that cannot be read keeps the last good plan and shows why
+  under the header.
+- **Status moves through `Status::after(Event)` only.** Started: waiting or
+  needs-you to working. Asked or stopped: working to needs-you. Resumed:
+  needs-you to working. Finished: anything to done. Reset: anything to waiting.
+  Anything else changes nothing. A task working with nothing running (after a
+  restart, or a file edited by hand) is needs-you (`Plan::settle`).
+- **Ready** = waiting and every task in `depends_on` done; an id that is not in
+  the plan counts as not done, so a typo holds the task back instead of
+  starting it early. "Waiting k/n" and "unblocks N" (tasks not done that wait
+  for it) come from the same data.
+- **Nothing starts by itself.** Run is per board and in memory only: a plan
+  cloned with a repository or written by someone else starts nothing until the
+  user presses Run (or Start now on one card). Run is refused in a folder not
+  trusted, and in a shared one (a guest's folder). At most `AT_ONCE` (4) tasks
+  work at the same time. A task that fails to start turns needs-you and pauses
+  the board, so it is told once and not retried every poll.
+- **Starting one** opens a console tab (the Console card, named after the task)
+  in the folder and runs the assistant there with the prompt as its one
+  argument: the user sees it, answers it and signs in with their own account.
+  An npm `.cmd`/`.bat` shim is run as `cmd /d /c call <shim> <prompt>` with
+  `"%!^&|<>` and line breaks taken out of the prompt (`safe_for_cmd`), so a
+  prompt cannot run commands of its own; a real program gets the prompt as is.
+- **Needs you** comes from two places: the console ended (the assistant
+  stopped), or the assistant followed on the canvas (`agents.rs`, hooks or
+  Codex sessions) waits. A followed assistant is tied to the task whose prompt
+  contains what it says it was asked (`same_request`, letters and digits only,
+  so the cmd clean-up and the 48-character brief still match) and that works in
+  the same folder; it working again makes the task working again.
+- **Drawing.** The board's place is computed from the folder's extent
+  (`BOARD_GAP` left of it), columns by depth (`depends_on` and `parent`; a
+  cycle stops after n passes), so edges run left to right. Edges go through
+  the canvas curve renderer with the folder's curves (`Plans::curves`, added to
+  `overlay::build_curves`' list): parent to child solid, "blocks" dashed with an
+  arrow; grey, accent into a working card, the warning colour (solid) into a
+  needs-you one. Cards are egui on the canvas painter, scaled with the zoom;
+  below 30 points high a card is only a coloured box. Clicking a card opens an
+  inline editor (no dialog): title, prompt, assistant, waits for, part of,
+  Start now, Mark done, Back to waiting, Console, Delete (asks once more inside
+  the editor). The header (fixed size) has Run/Pause, + Task and hide; the
+  toolbar's workflow button shows or hides the board of the folder in front.
+- Per frame the work is the plan's size (at most 200 tasks), never the
+  repository's; the file is read only when the watcher reports it or once per
+  opened folder.
+
 ### crates/code-canvas/src/paths.rs
 
 - A path is offered for completion when the caret is inside quotes (`"`, `'` or
@@ -2616,6 +2674,7 @@ keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" 
 | `tool` | `tool move\|edit\|draw\|rub\|clear\|colour <n>\|width <n>` | The pointer (`edit`), the hand (`move`) or the pencil (`draw`) of the toolbar; `rub` is the pencil rubbing out, `clear` takes away everything drawn, `colour` and `width` pick one of the pencil's by its place. `edit <path>` puts a caret whatever the tool is. |
 | `diff` | `diff on\|off\|split\|together\|fold\|unfold`, `diff around <lines>` | Show what changed inside the changed files: removed lines above the new ones or old and new side by side, with or without the unchanged lines folded, and how many of them stay around a change. |
 | `agent` | `agent <JSON of an event>`, `agent <name>` | What an assistant would send, as if it had arrived (a relative `path` is of the folder in front, such as a guest's shared one); or follow the one with that name. |
+| `plan` | `plan show`, `hide`, `run`, `pause`, `start <id>`, `done <id>`, `reset <id>`, `add <title>`, `assistant <program>` | Plan cards of the folder in front. `assistant` makes a program (relative to the folder) play every assistant the plan starts, as QA's fake one; `add` adds a task asked of `claude`. |
 | `workspace` | `workspace put\|off\|forget <folder>`, `workspace all` | Put a folder of the workspace on the canvas, take it off, forget it, or put them all. |
 | `share` | `share start [writers]`, `share stop`, `share relay [<address>]`, `share join <invitation> [name]`, `share follow\|writer\|reader <name>`, `share unfollow`, `share panel [close]` | Share the session or join one, follow someone, let someone edit or only look. `share relay` sets the relay the next `share start` goes through (none: share directly). |
 | `theme` | `theme <key or name>`, `theme save <name>` | Change the theme: a built-in one, one of an installed extension or one of yours. `save` saves the colours on screen as a theme of yours and switches to it. |

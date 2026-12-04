@@ -29,6 +29,8 @@ mod goto;
 mod history_panel;
 mod markers;
 mod minimap;
+mod plan;
+pub use plan::{PlanCard, PlanEdit, PlanOp, PlanView};
 mod progress_banner;
 mod rebase_panel;
 mod search_panel;
@@ -359,6 +361,7 @@ pub struct UiState {
     pub agents: Vec<AgentView>,
     pub agent_marks: Vec<AgentMark>,
     pub markers: Markers,
+    pub plan: PlanView,
     pub agent_trails: Vec<AgentTrail>,
     pub claude_connected: bool,
     pub restricted: bool,
@@ -457,6 +460,7 @@ impl Default for UiState {
             agents: Vec::new(),
             agent_marks: Vec::new(),
             markers: Default::default(),
+            plan: PlanView::default(),
             agent_trails: Vec::new(),
             claude_connected: false,
             restricted: false,
@@ -795,6 +799,7 @@ pub enum Action {
     Share(ShareOp),
     Workspace(WorkspaceOp),
     Agent(AgentOp),
+    Plan(PlanOp),
     ToggleUi,
     Commands,
     RevealInFiles(String),
@@ -1141,6 +1146,7 @@ pub fn build(
         switch_pill(ui, canvas, pages, active);
         agent_marks(&ctx, &on_canvas, st, canvas);
         peer_marks(&on_canvas, st, canvas);
+        plan::board(ui, &on_canvas, st, canvas, actions);
         card_button(ui, &on_canvas, st, actions);
     }
     if !bare {
@@ -4322,6 +4328,7 @@ fn toolbar(ctx: &egui::Context, st: &mut UiState, canvas: Rect, info: &FrameInfo
                         {
                             actions.push(Action::FormatFile(None));
                         }
+                        plan::toolbar_button(ui, st, b, actions);
                         ui.add_space(4.0);
                         let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
                         ui.painter().rect_filled(sep, 0.0, pal().border);
