@@ -4269,3 +4269,11 @@ user's screen. Production spawns of console programs already set the flag.
 
 
 
+
+## Extension host: edits, settings, file operations, activation, ccres (W2-H)
+
+- Document edits reach the host once per frame and per document. After the first full text the app sends one range (UTF-16 offsets, plus the old length) when under half of the text changed; the host answers `resync` if its text has another length, and the next edit is sent whole. When the outgoing queue holds more than 1,000 messages the pending edits wait and go out as one full sync.
+- `configuration.update` reads the file again, refuses to write when it cannot be parsed, and writes a temp file then renames it.
+- `applyWorkspaceEdit` sends create, delete and rename to the app (`fileOps`), which does them only in a trusted folder, inside the open folders and never in `.git` or the app's own folders. A file created that way is not a document open in the app, so text edits to it are still refused by the write check.
+- An activation that does not finish in 10 s is marked failed and the queue goes on.
+- `ccres` is an asynchronous protocol served from a worker thread; files over 256 MB are refused (413). Node tests: `node --test crates/code-canvas/exthost`.
