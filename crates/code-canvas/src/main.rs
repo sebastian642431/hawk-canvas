@@ -6,6 +6,7 @@ mod account;
 mod agents;
 mod analyser;
 mod app;
+mod backup;
 mod bench;
 mod branch_switch;
 mod camera;

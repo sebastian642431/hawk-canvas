@@ -32,6 +32,7 @@ mod disk_looks;
 mod find_bar;
 mod folder_links;
 mod github_sync;
+mod hot_exit;
 mod sharing;
 mod tabs;
 mod term_steps;
@@ -56,6 +57,14 @@ impl Gfx {
     fn gpu(&self) -> crate::page::Gpu<'_> {
         crate::page::Gpu { renderer: &self.renderer, device: &self.device, queue: &self.queue }
     }
+}
+
+fn recent_of(saved: &Session) -> Vec<PathBuf> {
+    let mut recent = saved.recent.clone();
+    if recent.is_empty() {
+        recent = saved.workspace.iter().map(|known| known.path.clone()).take(session::RECENT_FOLDERS).collect();
+    }
+    recent
 }
 
 fn key_name(key: &Key) -> Option<String> {
@@ -251,7 +260,8 @@ pub struct App {
     unfollowed: HashMap<String, (PathBuf, String)>,
     script: Option<Script>,
     exit_requested: bool,
-    exit_confirmed: bool,
+    hot: hot_exit::HotExit,
+    recent: Vec<PathBuf>,
     resize_edge: Option<ResizeDirection>,
     session_dirty: bool,
     last_save: Instant,
@@ -423,7 +433,8 @@ impl App {
             unfollowed: HashMap::new(),
             script: Script::from_env(),
             exit_requested: false,
-            exit_confirmed: false,
+            hot: Default::default(),
+            recent: recent_of(&saved),
             resize_edge: None,
             session_dirty: false,
             last_save: Instant::now(),
@@ -673,6 +684,7 @@ impl App {
             consoles: self.ui.console.saved(),
             tabs,
             tab,
+            recent: self.recent.clone(),
         });
     }
 
@@ -893,6 +905,7 @@ impl App {
         self.pages.push(page);
         self.switch_to(self.pages.len() - 1);
         self.know_folders();
+        session::remember_recent(&mut self.recent, &self.pages[self.active].root);
     }
 
     fn know_folders(&mut self) {
@@ -1006,6 +1019,17 @@ impl App {
             self.open_folder(path, None);
             self.save_session();
         }
+    }
+
+    fn open_recent(&mut self, path: PathBuf) {
+        if !path.is_dir() {
+            self.recent.retain(|known| *known != path);
+            let text = format!("{} is not there any more.", path.display());
+            self.ext.notice(ext::Level::Warn, "Files", text);
+            return;
+        }
+        self.open_folder(path, None);
+        self.save_session();
     }
 
     fn switch_to(&mut self, i: usize) {
@@ -1467,7 +1491,7 @@ impl App {
                         }
                         continue;
                     }
-                    if self.changed_under.insert((page.id, rel.clone())) {
+                    if self.changed_under.insert((page.id, rel.clone())) && !self.ask_disk_changed(i, &rel) {
                         let text = format!(
                             "{rel} was changed by another program while it has changes not saved here. Saving will replace what that program wrote."
                         );
@@ -2555,28 +2579,8 @@ impl App {
     }
 
     fn confirm_exit(&mut self) -> bool {
-        let unsaved = self.unsaved();
-        if unsaved.is_empty() || self.exit_confirmed {
-            return true;
-        }
-        if self.ui.ask.as_ref().is_none_or(|ask| ask.about != ui::Asked::Exit) {
-            let (title, text) = match unsaved.len() {
-                1 => ("Save the changes before closing?".to_string(), "One file has changes that are not saved."),
-                n => {
-                    (format!("Save the changes to {n} files before closing?"), "They have changes that are not saved.")
-                }
-            };
-            let mut ask = ui::Ask::new(ui::Asked::Exit, &title, format!("{text} Without saving they are lost."))
-                .choice("Save and close", ui::ChoiceLook::Main, ui::Answer::Yes)
-                .choice("Close without saving", ui::ChoiceLook::Plain, ui::Answer::Other)
-                .choice("Cancel", ui::ChoiceLook::Plain, ui::Answer::Cancel);
-            ask.items = unsaved.into_iter().map(|(_, rel)| rel).collect();
-            ask.danger = false;
-            self.ui.ask = Some(ask);
-            self.ui.settings.open = false;
-            self.request_redraw();
-        }
-        false
+        self.write_backups();
+        true
     }
 
     fn answered(&mut self, about: ui::Asked, answer: ui::Answer) {
@@ -2667,19 +2671,8 @@ impl App {
                 self.share_op(if join { ui::ShareOp::Join } else { ui::ShareOp::Start });
                 self.ui.share.open = true;
             }
-            (ui::Asked::Exit, ui::Answer::Yes) => {
-                let unsaved = self.unsaved();
-                self.save_these(unsaved, false);
-                self.exit_requested = self.unsaved().is_empty();
-                if !self.exit_requested {
-                    self.restart_as = None;
-                }
-            }
-            (ui::Asked::Exit, ui::Answer::Other) => {
-                self.exit_confirmed = true;
-                self.exit_requested = true;
-            }
-            (ui::Asked::Exit, ui::Answer::Cancel) => self.restart_as = None,
+            (ui::Asked::Restore, answer) => self.restore_answered(answer),
+            (ui::Asked::DiskChanged { folder, path }, answer) => self.disk_changed_answered(folder, path, answer),
             (ui::Asked::Sync, ui::Answer::Yes) => self.sync_answered(true),
             (ui::Asked::Sync, ui::Answer::Other) => self.sync_answered(false),
             (ui::Asked::SyncInstall, answer) => self.sync_install_answered(answer),
@@ -4059,6 +4052,7 @@ impl App {
             Action::Tabs(op) => self.tab_op(op),
             Action::CloseTab(i) => self.close_folder(i, false),
             Action::OpenFolder => self.pick_folder(),
+            Action::OpenRecent(path) => self.open_recent(path),
             Action::Rescan => self.rescan(),
             Action::Fit => self.frame_every_folder(),
             Action::ZoomBy(f) => self.zoom_center(f),
@@ -5619,6 +5613,7 @@ impl App {
         if !self.changed_under.is_empty() {
             self.settle_changed_under();
         }
+        self.hot_exit_tick();
         busy |= self.poll_agents();
         if self.claude_offer_due.is_some_and(|due| due <= Instant::now()) {
             self.claude_offer_due = None;
@@ -6230,6 +6225,9 @@ impl App {
         self.agents_view();
         self.know_folders();
         self.ui.workspace = self.workspace_rows();
+        if self.ui.recent != self.recent {
+            self.ui.recent = self.recent.clone();
+        }
         let mut travelling = false;
         for page in &mut self.pages {
             if let Some(t) = page.target {
@@ -7040,7 +7038,6 @@ impl ApplicationHandler for App {
                 if let Err(e) = std::process::Command::new(&program).spawn() {
                     log::error!("the new version did not start ({}): {e}", program.display());
                     self.exit_requested = false;
-                    self.exit_confirmed = false;
                     let old = program.with_extension("old.exe");
                     let text = format!(
                         "The new version was installed but did not start ({e}). This one keeps running; the one before it is kept as {}.",
@@ -7073,7 +7070,7 @@ impl ApplicationHandler for App {
         });
         let tick = (progressing && shown).then(|| self.last_tick + tick_every);
         let notice = self.ext.next_notice_change();
-        let wake = [self.next_repaint, tick, notice].into_iter().flatten().min();
+        let wake = [self.next_repaint, tick, notice, self.hot.wake].into_iter().flatten().min();
         let look_again = self.own_build.is_some().then(|| self.build_checked + Duration::from_secs(5));
         let churn_again = self.churn.is_busy().then(|| now + Duration::from_secs(5));
         let wake = [wake, look_again, churn_again].into_iter().flatten().min();

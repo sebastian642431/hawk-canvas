@@ -1099,6 +1099,10 @@ impl Editor {
         }
     }
 
+    pub fn base_stamp(&self) -> u64 {
+        crate::backup::stamp(&self.on_disk)
+    }
+
     pub fn read_as(&self, disk: &str) -> bool {
         self.on_disk == disk
     }

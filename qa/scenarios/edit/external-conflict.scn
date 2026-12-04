@@ -1,0 +1,21 @@
+title: A file with unsaved text that another program changes at the same place asks Keep mine, Take disk or Compare; Take disk drops the unsaved text
+folders: edit-odd
+limit: 50
+forbid-log: cannot edit
+forbid-log: script: ignoring
+expect-file: edit-odd/a.txt :: (?-i)first of a
+
+wait 3000
+goto a.txt
+wait 800
+edit a.txt 1 1
+type MINE
+touch a.txt written by another program
+wait 1500
+mark asked
+wait 400
+answer Take disk
+wait 1200
+mark took-disk
+wait 400
+quit

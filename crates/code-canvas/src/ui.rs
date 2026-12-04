@@ -32,6 +32,7 @@ mod rebase_panel;
 mod search_panel;
 mod settings;
 mod versions_menu;
+mod welcome;
 
 use crate::keys::{Command, Keymap};
 
@@ -351,6 +352,7 @@ pub struct UiState {
     pub ask: Option<Ask>,
     pub share: ShareView,
     pub workspace: Vec<WorkspaceRow>,
+    pub recent: Vec<std::path::PathBuf>,
     pub agents: Vec<AgentView>,
     pub agent_marks: Vec<AgentMark>,
     pub agent_trails: Vec<AgentTrail>,
@@ -448,6 +450,7 @@ impl Default for UiState {
             ask: None,
             share: ShareView::default(),
             workspace: Vec::new(),
+            recent: Vec::new(),
             agents: Vec::new(),
             agent_marks: Vec::new(),
             agent_trails: Vec::new(),
@@ -685,6 +688,7 @@ pub enum Action {
     SwitchTab(usize),
     CloseTab(usize),
     OpenFolder,
+    OpenRecent(std::path::PathBuf),
     Rescan,
     FlyToPath(String),
     /// A changed file of Source Control: the canvas goes to its first change, or to the next one
@@ -1130,7 +1134,10 @@ pub fn build(
         on_canvas.circle_stroke(at, reach, Stroke::new(1.0, pal().text));
     }
     if !in_tab {
-        center_message(ui, canvas, pages.get(active), &st.keys);
+        match pages.get(active) {
+            Some(page) => center_message(ui, canvas, Some(page), &st.keys),
+            None => welcome::show(ui.ctx(), st, canvas, actions),
+        }
         switch_pill(ui, canvas, pages, active);
         agent_marks(&ctx, &on_canvas, st, canvas);
         peer_marks(&on_canvas, st, canvas);
@@ -5303,7 +5310,11 @@ pub enum Asked {
         folder: std::path::PathBuf,
         shared: bool,
     },
-    Exit,
+    Restore,
+    DiskChanged {
+        folder: std::path::PathBuf,
+        path: String,
+    },
     ResetColours,
     DeleteTheme {
         key: String,
@@ -5387,6 +5398,7 @@ impl NameFor {
 pub enum Answer {
     Yes,
     Other,
+    Third,
     Cancel,
 }
 
@@ -5868,7 +5880,11 @@ fn quick_score(path: &str, query: &str) -> Option<i32> {
     None
 }
 
-fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(String, Action)> {
+fn palette_commands(
+    ext: &Extensions,
+    diff: crate::page::DiffView,
+    recent: &[std::path::PathBuf],
+) -> Vec<(String, Action)> {
     let mut out: Vec<(String, Action)> = vec![
         ("File: Open Folder…".into(), Action::OpenFolder),
         ("File: Save (the file being edited, or every unsaved file)".into(), Action::SaveFile),
@@ -5930,6 +5946,7 @@ fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(Strin
         ("Extensions: Install from VSIX…".into(), Action::InstallVsix),
     ];
     out.extend(console::palette());
+    out.extend(recent.iter().map(|path| (welcome::recent_label(path), Action::OpenRecent(path.clone()))));
     use crate::versions::{Bulk, Op};
     let versions = [
         ("Versions: Update Dependencies of the File to Their Latest Versions", Op::Update(Bulk::Latest, None)),
@@ -5959,6 +5976,7 @@ fn quick_open(
     actions: &mut Vec<Action>,
 ) {
     let in_tab = st.tabs.front().is_some();
+    let recent = st.recent.clone();
     let Some(q) = &mut st.quick else { return };
     let file_icons = &mut st.file_icons;
     let mut close = false;
@@ -5996,7 +6014,7 @@ fn quick_open(
                     if let Some(filter) = q.query.strip_prefix('>') {
                         let filter = filter.trim().to_lowercase();
                         let diff = page.map(|page| page.diff).unwrap_or_default();
-                        let mut rows: Vec<(i32, String, Action)> = palette_commands(ext, diff)
+                        let mut rows: Vec<(i32, String, Action)> = palette_commands(ext, diff, &recent)
                             .into_iter()
                             .filter_map(|(label, action)| {
                                 let score = if filter.is_empty() {
