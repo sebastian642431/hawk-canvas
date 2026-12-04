@@ -669,10 +669,13 @@ pub fn build(
     layout.visit_visible(&world, |_, n| {
         let tl = view.to_screen([n.rect.x, n.rect.y]);
         let w_px = n.rect.w * z;
+        if prune_label_subtree(w_px, n.rect.h * z, FILE_LABEL_H * z, s) {
+            return false;
+        }
         match n.kind {
             NodeKind::Dir if n.collapsed => {
                 let h_px = n.rect.h * z;
-                if w_px > 46.0 * s && h_px > 22.0 * s {
+                if label_width_visible(w_px, s) && h_px > 22.0 * s {
                     let size = (h_px * 0.16).clamp(11.0 * s, 20.0 * s).round();
                     let label = fitted(text, &n.name, "/  +", size, true, w_px - 8.0 * s);
                     let tw = text.measure(&label, size, true).min(w_px - 8.0 * s);
@@ -947,7 +950,10 @@ pub fn build(
                     }
                 }
                 if let Some((a, b)) = caret.selection() {
-                    for line in a.line..=b.line {
+                    let count = repo.file_index(&editor.rel_path).map_or(0, |fi| repo.files[fi].line_count());
+                    let visible = n.visible_lines(&world, count);
+                    for line in visible.into_iter().flat_map(|(_, lines)| selected_visible_lines(a.line, b.line, lines))
+                    {
                         let from = if line == a.line { editor.display_col(a) } else { 0 };
                         let to = if line == b.line {
                             editor.display_col(b)
@@ -1329,9 +1335,45 @@ pub fn build(
     out
 }
 
+fn prune_label_subtree(width: f32, height: f32, file_label_height: f32, scale: f32) -> bool {
+    width < 1.0
+        || height < 1.0
+        || (!label_width_visible(width, scale) && file_label_height < 9.0 && height < 9.0 * scale * 1.3 + 2.0)
+}
+
+fn label_width_visible(width: f32, scale: f32) -> bool {
+    width >= 1.0 && width > 46.0 * scale
+}
+
+fn selected_visible_lines(first: usize, last: usize, visible: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    first.max(visible.start)..last.saturating_add(1).min(visible.end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_prune_at_the_same_width_at_each_scale() {
+        for scale in [1.0, 1.5, 2.0] {
+            assert!(!label_width_visible(46.0 * scale, scale));
+            assert!(label_width_visible(46.0 * scale + 0.1, scale));
+        }
+        assert!(!label_width_visible(0.9, 0.01));
+        assert!(prune_label_subtree(40.0, 10.0, 1.0, 1.0));
+        assert!(!prune_label_subtree(40.0, 10.0, 9.0, 1.0));
+        assert!(!prune_label_subtree(40.0, 90.0, 1.0, 1.0));
+        assert!(prune_label_subtree(0.9, 90.0, 9.0, 1.0));
+    }
+
+    #[test]
+    fn selection_only_visits_visible_source_lines() {
+        assert_eq!(selected_visible_lines(0, 999_999, 400..440), 400..440);
+        assert_eq!(selected_visible_lines(410, 420, 400..440), 410..421);
+        assert_eq!(selected_visible_lines(410, 999_999, 400..440), 410..440);
+        assert_eq!(selected_visible_lines(0, 420, 400..440), 400..421);
+        assert_eq!(selected_visible_lines(0, 10, 400..440).count(), 0);
+    }
 
     #[test]
     fn lenses_find_room_above_their_line() {
