@@ -4112,3 +4112,10 @@ culling only after coordinating the extra caller/culling regions with the owner.
   `git check-ignore` run there; the notice and the media player follow when the answer comes.
 - The longest stall of the UI thread (from `new_events` to the end of `about_to_wait`) is logged at
   debug level every 10 s (`Stall`).
+
+## Test helpers spawn console programs without a window
+Every console program a test starts (git in the git.rs test repos, cmd mklink in the
+extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
+run from an agent or an IDE, so a child without the flag gets a brand-new console, which
+Windows hands to Windows Terminal: each spawn opened an empty terminal window on the
+user's screen. Production spawns of console programs already set the flag.
