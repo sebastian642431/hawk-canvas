@@ -9,7 +9,7 @@ use crate::symbols::{Symbol, SymbolKind};
 use crate::syntax::{Analysis, Block, TokenKind};
 
 const MAGIC: &[u8; 4] = b"CCSC";
-const FORMAT: u32 = 4;
+const FORMAT: u32 = include!(concat!(env!("OUT_DIR"), "/store_format.rs"));
 const BATCH: usize = 4096;
 const WHOLE: u64 = 512 << 20;
 
@@ -233,8 +233,17 @@ fn decode(record: &[u8], rel_path: &str, root: &Arc<Path>, stamp: (u64, u64)) ->
         });
         name_at.push(r.u32()?);
     }
+    let sound_parents =
+        analysis.symbols.iter().enumerate().all(|(i, s)| s.parent == u32::MAX || (s.parent as usize) < i);
+    if !sound_parents {
+        return None;
+    }
     for _ in 0..r.u32()? {
-        analysis.impl_traits.push((r.u32()?, r.u32()?, r.u16()?));
+        let traits = (r.u32()?, r.u32()?, r.u16()?);
+        if traits.0 as usize >= symbols {
+            return None;
+        }
+        analysis.impl_traits.push(traits);
     }
     let names: Box<str> = r.text()?.into();
     let whole = analysis.symbols.iter().zip(&name_at).all(|(symbol, at)| {
@@ -246,7 +255,11 @@ fn decode(record: &[u8], rel_path: &str, root: &Arc<Path>, stamp: (u64, u64)) ->
     }
     let mut implemented = Vec::new();
     for _ in 0..r.u32()? {
-        implemented.push((r.u32()?, Box::<str>::from(r.text()?)));
+        let symbol = r.u32()?;
+        if symbol as usize >= symbols {
+            return None;
+        }
+        implemented.push((symbol, Box::<str>::from(r.text()?)));
     }
     let (idents, threes) = (r.words()?, r.words()?);
     if !idents.len().is_power_of_two() && !idents.is_empty() || !threes.len().is_power_of_two() && !threes.is_empty() {
@@ -371,7 +384,7 @@ impl Kept {
             let path: Box<str> = r.text()?.into();
             let stamp = (r.u64()?, r.u64()?);
             let (at, len) = (r.u64()?, r.u32()?);
-            if at + len as u64 > table_at {
+            if at.checked_add(len as u64).is_none_or(|end| end > table_at) {
                 return None;
             }
             entries.push(Entry { path, stamp, at, len });
@@ -390,12 +403,20 @@ impl Kept {
         if entry.stamp != stamp {
             return None;
         }
-        if let Some(whole) = &self.whole {
-            return decode(&whole[entry.at as usize..entry.at as usize + entry.len as usize], rel_path, root, stamp);
-        }
-        let mut record = vec![0u8; entry.len as usize];
-        read_at(&self.file, &mut record, entry.at).ok()?;
-        decode(&record, rel_path, root, stamp)
+        let kept = match &self.whole {
+            Some(whole) => {
+                let end = usize::try_from(entry.at).ok()?.checked_add(entry.len as usize)?;
+                let record = whole.get(usize::try_from(entry.at).ok()?..end)?;
+                decode(record, rel_path, root, stamp)?
+            }
+            None => {
+                let mut record = vec![0u8; entry.len as usize];
+                read_at(&self.file, &mut record, entry.at).ok()?;
+                decode(&record, rel_path, root, stamp)?
+            }
+        };
+        let files = self.files;
+        kept.1.edges.iter().all(|(to, _, _)| (*to as usize) < files).then_some(kept)
     }
 }
 
@@ -466,6 +487,68 @@ mod tests {
 
         let fresh = ScanOptions { reuse: false, ..opts.clone() };
         assert_eq!(open(&fresh).0.reused, 0, "asked to read everything again");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn crafted(opts: &ScanOptions, at: u64, len: u32) -> Vec<u8> {
+        let mut out = Out::default();
+        out.0.extend_from_slice(MAGIC);
+        out.bytes(&made_with(opts));
+        out.u64(names_hash(["a.rs"].into_iter()));
+        out.u32(1);
+        let table_at = out.0.len() as u64;
+        out.u32(1);
+        out.bytes(b"a.rs");
+        out.u64(1);
+        out.u64(2);
+        out.u64(at);
+        out.u32(len);
+        out.u64(table_at);
+        out.0
+    }
+
+    #[test]
+    fn a_cache_with_a_record_far_past_its_end_is_refused_without_panicking() {
+        let folder = std::env::temp_dir().join(format!("code-canvas-store-crafted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let opts = ScanOptions::default();
+        let path = folder.join("crafted.bin");
+        std::fs::write(&path, crafted(&opts, u64::MAX - 1, 10)).unwrap();
+        assert!(Kept::read(&path, &opts).is_none());
+        std::fs::write(&path, crafted(&opts, 0, 10)).unwrap();
+        assert!(Kept::read(&path, &opts).is_some(), "a sane table is still read");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_record_whose_links_point_outside_is_refused() {
+        let folder = std::env::temp_dir().join(format!("code-canvas-store-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src").join("a.rs"), "mod b;\n\nfn main() {\n    b::go();\n}\n").unwrap();
+        std::fs::write(folder.join("src").join("b.rs"), "pub fn go() {}\n").unwrap();
+        let opts = ScanOptions { cache: Some(folder.join("kept.bin")), ..Default::default() };
+        let mut repo = scan(&folder.join("src"), &opts, None);
+        let (_, per_file) = crate::deps::analyze_keeping(&repo);
+        keep(&mut repo, &per_file, &opts).unwrap();
+        let root: Arc<Path> = Arc::from(folder.join("src").as_path());
+        let kept = Kept::read(&opts.cache.clone().unwrap(), &opts).unwrap();
+        let stamp = repo.files[0].stamp;
+        assert!(kept.file("a.rs", stamp, &root).is_some());
+
+        let mut bad = FileDeps::default();
+        bad.edges.push((99, 1, DepKind::ALL[0]));
+        let mut again = scan(&folder.join("src"), &ScanOptions { reuse: false, ..opts.clone() }, None);
+        keep(&mut again, &[bad, FileDeps::default()], &opts).unwrap();
+        let kept = Kept::read(&opts.cache.clone().unwrap(), &opts).unwrap();
+        assert!(kept.file("a.rs", stamp, &root).is_none(), "an edge to a file that is not there");
+        assert!(kept.file("b.rs", repo.files[1].stamp, &root).is_some());
+
+        assert!(!repo.files[0].analysis.symbols.is_empty());
+        repo.files[0].analysis.symbols[0].parent = 7;
+        let record = encode(&repo.files[0], &FileDeps::default());
+        assert!(decode(&record, "a.rs", &root, stamp).is_none(), "a parent that does not exist");
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

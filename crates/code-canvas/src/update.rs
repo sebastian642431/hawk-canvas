@@ -22,6 +22,18 @@ pub struct Release {
     pub version: String,
     pub page: String,
     pub download: Option<String>,
+    pub sha256: Option<String>,
+    pub sha256_url: Option<String>,
+}
+
+fn hex_digest(text: &str) -> Option<String> {
+    let hex = text.trim().strip_prefix("sha256:").unwrap_or(text.trim());
+    let hex = hex.split_whitespace().next()?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn numbers(version: &str) -> Vec<u64> {
@@ -44,17 +56,37 @@ pub fn parse_release(json: &Value) -> Option<Release> {
     let wanted = format!("https://github.com/{REPOSITORY}/releases/download/");
     let former = format!("https://github.com/{FORMER_REPOSITORY}/releases/download/");
     let assets = json.get("assets").and_then(Value::as_array).map_or(&[][..], |assets| assets.as_slice());
-    let download = ASSETS.iter().find_map(|name| {
+    let from_here = |url: &&str| url.starts_with(&wanted) || url.starts_with(&former);
+    let chosen = ASSETS.iter().find_map(|name| {
+        assets.iter().filter(|a| a.get("name").and_then(Value::as_str) == Some(*name)).find_map(|a| {
+            let url = a.get("browser_download_url").and_then(Value::as_str).filter(from_here)?;
+            let digest = a.get("digest").and_then(Value::as_str).and_then(hex_digest);
+            Some((*name, url.to_string(), digest))
+        })
+    });
+    let sha256_url = chosen.as_ref().and_then(|(name, _, _)| {
+        let wanted = format!("{name}.sha256");
         assets
             .iter()
-            .filter(|a| a.get("name").and_then(Value::as_str) == Some(*name))
+            .filter(|a| a.get("name").and_then(Value::as_str) == Some(wanted.as_str()))
             .filter_map(|a| a.get("browser_download_url").and_then(Value::as_str))
-            .find(|url| url.starts_with(&wanted) || url.starts_with(&former))
+            .find(from_here)
             .map(str::to_string)
     });
+    let (download, sha256) = match chosen {
+        Some((_, url, digest)) => (Some(url), digest),
+        None => (None, None),
+    };
     let page =
         text("html_url").map(str::to_string).unwrap_or_else(|| format!("https://github.com/{REPOSITORY}/releases"));
-    Some(Release { version, page, download: download.filter(|_| cfg!(windows)) })
+    let listed = cfg!(windows);
+    Some(Release {
+        version,
+        page,
+        download: download.filter(|_| listed),
+        sha256: sha256.filter(|_| listed),
+        sha256_url: sha256_url.filter(|_| listed),
+    })
 }
 
 fn agent() -> ureq::Agent {
@@ -116,6 +148,16 @@ pub fn clean_up() {
     }
 }
 
+fn expected_hash(release: &Release) -> Result<String, String> {
+    if let Some(hash) = &release.sha256 {
+        return Ok(hash.clone());
+    }
+    let url = release.sha256_url.as_deref().ok_or("this release publishes no checksum, so it is not installed")?;
+    let mut response = agent().get(url).header("User-Agent", USER_AGENT).call().map_err(|e| e.to_string())?;
+    let text = response.body_mut().with_config().limit(4096).read_to_string().map_err(|e| e.to_string())?;
+    hex_digest(&text).ok_or_else(|| "the checksum published with the release is not readable".to_string())
+}
+
 fn install(release: &Release) -> Result<PathBuf, String> {
     use std::io::Read;
     let url = release.download.as_deref().ok_or("this release has no program for this system")?;
@@ -128,32 +170,62 @@ fn install(release: &Release) -> Result<PathBuf, String> {
     if bytes.len() < 1024 * 1024 || !bytes.starts_with(b"MZ") {
         return Err("what was downloaded is not the program".to_string());
     }
+    let expected = expected_hash(release)?;
+    if sha256_of(&bytes) != expected {
+        return Err("what was downloaded does not match the checksum published with the release".to_string());
+    }
     std::fs::write(&fresh, &bytes).map_err(|e| format!("the download could not be saved: {e}"))?;
     swap(&exe, &fresh)?;
     Ok(exe)
 }
 
-pub fn open_page(url: &str) {
-    let mut command = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
-    } else {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+fn openable(target: &str) -> Option<String> {
+    if target.is_empty() || target.chars().any(char::is_control) {
+        return None;
     }
-    if let Err(e) = command.spawn() {
-        log::warn!("could not open {url}: {e}");
+    let lower = target.to_ascii_lowercase();
+    if ["http://", "https://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme)) {
+        return Some(target.to_string());
+    }
+    let path = std::path::absolute(Path::new(target)).ok()?;
+    path.exists().then(|| path.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn launch(target: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |text: &str| std::ffi::OsStr::new(text).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, target) = (wide("open"), wide(target));
+    let code = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if code as usize > 32 {
+        Ok(())
+    } else {
+        Err(format!("the system answered {}", code as usize))
+    }
+}
+
+#[cfg(not(windows))]
+fn launch(target: &str) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(program).arg(target).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn open_page(target: &str) {
+    let Some(target) = openable(target) else {
+        log::warn!("not opening {target:?}: it is neither a web address, a mail address nor an existing path");
+        return;
+    };
+    if let Err(e) = launch(&target) {
+        log::warn!("could not open {target}: {e}");
     }
 }
 
@@ -326,6 +398,7 @@ mod tests {
         });
         let release = parse_release(&answer).unwrap();
         assert_eq!(release.version, "0.2.0");
+        assert_eq!(release.sha256, None);
         assert!(release.page.ends_with("/tag/v0.2.0"));
         if cfg!(windows) {
             assert!(release.download.unwrap().ends_with("/v0.2.0/hawk-canvas.exe"));
@@ -357,6 +430,83 @@ mod tests {
         }
         assert_eq!(parse_release(&json!({ "tag_name": "v1.0.0", "draft": true })), None);
         assert_eq!(parse_release(&json!({ "message": "Not Found" })), None);
+    }
+
+    #[test]
+    fn the_checksum_file_of_the_release_workflow_is_read_whatever_its_case() {
+        let hex = "0123456789abcdef".repeat(4);
+        let line = format!("{hex}  hawk-canvas.exe");
+        assert_eq!(hex_digest(&line), Some(hex.clone()));
+        assert_eq!(hex_digest(&line.to_uppercase()), Some(hex.clone()));
+        assert_eq!(
+            hex_digest(&format!(
+                "{line}
+"
+            )),
+            Some(hex)
+        );
+        assert_eq!(hex_digest("short  hawk-canvas.exe"), None);
+    }
+
+    #[test]
+    fn the_checksum_comes_from_the_digest_or_from_the_checksum_asset() {
+        let hex = "ab".repeat(32);
+        let base = "https://github.com/sebastian642431/hawk-canvas/releases/download/v1.0.0/";
+        let answer = json!({ "tag_name": "v1.0.0", "assets": [
+            { "name": "hawk-canvas.exe", "browser_download_url": format!("{base}hawk-canvas.exe"), "digest": format!("sha256:{}", hex.to_uppercase()) },
+            { "name": "hawk-canvas.exe.sha256", "browser_download_url": format!("{base}hawk-canvas.exe.sha256") }
+        ]});
+        let release = parse_release(&answer).unwrap();
+        if cfg!(windows) {
+            assert_eq!(release.sha256.as_deref(), Some(hex.as_str()));
+            assert!(release.sha256_url.unwrap().ends_with("/hawk-canvas.exe.sha256"));
+        }
+        let none = json!({ "tag_name": "v1.0.0", "assets": [
+            { "name": "hawk-canvas.exe", "browser_download_url": format!("{base}hawk-canvas.exe"), "digest": "md5:12" }
+        ]});
+        let release = parse_release(&none).unwrap();
+        assert_eq!((release.sha256, release.sha256_url), (None, None));
+        assert_eq!(hex_digest(&format!("{hex}  hawk-canvas.exe\n")).as_deref(), Some(hex.as_str()));
+        assert_eq!(hex_digest("sha256:short"), None);
+        assert_eq!(hex_digest(""), None);
+    }
+
+    #[test]
+    fn the_hash_of_known_bytes() {
+        assert_eq!(sha256_of(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn a_release_without_any_checksum_is_refused() {
+        let release = Release {
+            version: "1.0.0".into(),
+            page: String::new(),
+            download: Some("https://example.com/x.exe".into()),
+            sha256: None,
+            sha256_url: None,
+        };
+        assert!(expected_hash(&release).is_err());
+        let known = Release { sha256: Some("ab".repeat(32)), ..release };
+        assert_eq!(expected_hash(&known).unwrap(), "ab".repeat(32));
+    }
+
+    #[test]
+    fn only_web_addresses_mail_and_existing_paths_are_opened() {
+        assert_eq!(openable("https://example.com/a?b=1&c=2").as_deref(), Some("https://example.com/a?b=1&c=2"));
+        assert_eq!(openable("HTTP://example.com").as_deref(), Some("HTTP://example.com"));
+        assert!(openable("mailto:a@b.c").is_some());
+        assert_eq!(openable(""), None);
+        assert_eq!(openable("calc.exe"), None);
+        assert_eq!(openable("javascript:alert(1)"), None);
+        assert_eq!(openable("file:///C:/Windows/notepad.exe"), None);
+        assert_eq!(openable("https://example.com/\nx"), None);
+        assert_eq!(openable("C:\\definitely\\not\\here & calc"), None);
+        let dir = std::env::temp_dir().join(format!("code-canvas-test-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a & b.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(openable(&file.to_string_lossy()), Some(file.to_string_lossy().into_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
