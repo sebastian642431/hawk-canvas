@@ -112,6 +112,36 @@ fn main() {
         same(&repo, &layout, &found, check)
     );
 
+    let edge = found
+        .edges
+        .iter()
+        .find(|e| found.in_cycle(e) && e.kind != deps::DepKind::Module)
+        .or_else(|| found.edges.iter().find(|e| e.kind != deps::DepKind::Module))
+        .copied()
+        .expect("an import");
+    let cyclic = found.in_cycle(&edge);
+    let importer = edge.from as usize;
+    let one_importer: BTreeSet<u32> = [edge.from].into();
+    let kept = repo.files[importer].text().to_string();
+    let cut: String = kept
+        .split_inclusive('\n')
+        .enumerate()
+        .map(|(i, l)| if i == edge.line as usize { &l[l.trim_end_matches(['\r', '\n']).len()..] } else { l })
+        .collect();
+    for (step, text) in [("taken out", &cut), ("put back", &kept)] {
+        repo.replace_source(importer, text, &opts);
+        layout.resize_file(&repo, &filter, importer).expect("in place");
+        repo.reindex_symbols();
+        let t = Instant::now();
+        found.update_files(&repo, &one_importer);
+        let deps_ms = ms(t);
+        println!(
+            "one import {step} (in a cycle: {cyclic}, {} cycles): imports {deps_ms:.3} ms{}",
+            found.cycles,
+            same(&repo, &layout, &found, check)
+        );
+    }
+
     if !write {
         return;
     }

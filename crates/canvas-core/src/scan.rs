@@ -923,7 +923,10 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: Option<Arc<ScanProgress>>
 
     let tree_ms = t_tree.elapsed().as_millis();
     let t_index = Instant::now();
-    let symbols = crate::refs::SymbolIndex::build(&files);
+    let symbols = match &pool {
+        Ok(pool) => pool.install(|| crate::refs::SymbolIndex::build(&files)),
+        Err(_) => crate::refs::SymbolIndex::build(&files),
+    };
     let index_ms = t_index.elapsed().as_millis();
     let total_lines = files.iter().map(|f| f.line_count()).sum();
     Repo {

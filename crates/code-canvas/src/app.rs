@@ -28,6 +28,7 @@ mod tree_files;
 mod assistants;
 mod churn_watch;
 mod consoles;
+mod disk_looks;
 mod find_bar;
 mod folder_links;
 mod github_sync;
@@ -264,6 +265,7 @@ pub struct App {
     watcher: crate::watch::Watcher,
     auto_rescan: Option<Instant>,
     rescan_later: HashSet<u32>,
+    disk_looks: disk_looks::Worker,
     pending_job: Option<crate::tree_ops::Job>,
     pasting_cut: bool,
     tree_undo: Option<tree_files::Undoable>,
@@ -434,6 +436,7 @@ impl App {
             watcher: crate::watch::Watcher::new(),
             auto_rescan: None,
             rescan_later: HashSet::new(),
+            disk_looks: disk_looks::Worker::default(),
             pending_job: None,
             pasting_cut: false,
             tree_undo: None,
@@ -1280,7 +1283,21 @@ impl App {
         }
     }
 
-    fn on_disk_changes(&mut self, mut batch: crate::watch::Batch) {
+    fn on_disk_changes(&mut self, batch: crate::watch::Batch) {
+        let looks = self.disk_looks_of(batch);
+        self.take_in_disk_looks(looks.into_iter().map(disk_looks::look).collect());
+    }
+
+    fn on_disk_changes_later(&mut self, batch: crate::watch::Batch) {
+        let looks = self.disk_looks_of(batch);
+        if looks.is_empty() {
+            self.request_redraw();
+        } else if let Some(looked) = self.disk_looks.ask(looks) {
+            self.take_in_disk_looks(looked);
+        }
+    }
+
+    fn disk_looks_of(&mut self, mut batch: crate::watch::Batch) -> Vec<disk_looks::Look> {
         log::debug!(
             "changed on disk: {} files {:?}, git of {} folders",
             batch.files.len(),
@@ -1307,22 +1324,22 @@ impl App {
             false
         });
         if batch.files.is_empty() && batch.git.is_empty() {
-            return;
+            return Vec::new();
         }
         for root in &batch.git {
             if let Some(page) = self.pages.iter_mut().find(|p| &p.root == root) {
                 page.refresh_git();
             }
         }
-        let mut known: Vec<Vec<String>> = vec![Vec::new(); self.pages.len()];
-        let mut other: Vec<Vec<String>> = vec![Vec::new(); self.pages.len()];
-        let mut seen: Option<(usize, String, u32)> = None;
+        let page_look =
+            |p: &Page| disk_looks::Look { page: p.id, root: p.root.clone(), only: p.only, items: Vec::new() };
+        let mut looks: Vec<disk_looks::Look> = self.pages.iter().map(page_look).collect();
         let now = Instant::now();
-        for path in &batch.files {
-            if self.is_unfollowed(path) {
+        for path in batch.files {
+            if self.is_unfollowed(&path) {
                 continue;
             }
-            let Some((i, rel)) = self.locate_file(path) else { continue };
+            let Some((i, rel)) = self.locate_file(&path) else { continue };
             self.churn.wrote(now, &self.pages[i].root, &rel);
             if skipped(&rel) {
                 continue;
@@ -1331,53 +1348,52 @@ impl App {
                 self.sharing.touched.push((self.pages[i].id, rel.clone()));
             }
             let on_canvas = self.pages[i].ready().is_some_and(|r| r.repo.file_index(&rel).is_some());
-            match (on_canvas, path.is_file()) {
-                (true, true) => {
-                    self.pictures.forget(path);
-                    known[i].push(rel)
+            let under = match on_canvas {
+                true => {
+                    self.pictures.forget(&path);
+                    Vec::new()
                 }
-                (true, false) => {
-                    let page = &self.pages[i];
-                    let unsaved = page.editors.get(&rel).is_some_and(|e| e.dirty);
-                    if unsaved && self.changed_under.insert((page.id, rel.clone())) {
-                        let text = format!(
-                            "{rel} was deleted by another program while it has changes not saved here. Saving will write it again."
-                        );
-                        self.ext.notice(ext::Level::Warn, "Files", text);
-                    }
-                    other[i].push(rel)
+                false => {
+                    let under =
+                        self.pages[i].ready().map(|r| r.repo.files_under(&rel).map(|f| f.rel_path.clone()).collect());
+                    under.unwrap_or_default()
                 }
-                (false, true) => other[i].push(rel),
-                (false, false) if !path.exists() => {
-                    let under = self.pages[i].ready().map(|r| r.repo.files_under(&rel).map(|f| f.rel_path.clone()));
-                    other[i].extend(under.into_iter().flatten());
-                }
-                (false, false) => {}
-            }
-        }
-        for i in 0..self.pages.len() {
-            if self.pages[i].only {
-                other[i].clear();
-            }
-            let root = self.pages[i].root.clone();
-            let fresh = if other[i].is_empty() {
-                Vec::new()
-            } else {
-                crate::git::not_ignored(&root, std::mem::take(&mut other[i]))
             };
-            if known[i].is_empty() && fresh.is_empty() {
+            looks[i].items.push(disk_looks::Item { path, rel, on_canvas, under });
+        }
+        looks.retain(|look| !look.items.is_empty());
+        looks
+    }
+
+    fn take_in_disk_looks(&mut self, looked: Vec<disk_looks::Looked>) {
+        let mut seen: Option<(usize, String, u32)> = None;
+        for looked in looked {
+            let Some(i) = self.pages.iter().position(|page| page.id == looked.page) else { continue };
+            for rel in &looked.deleted {
+                let page = &self.pages[i];
+                let unsaved = page.editors.get(rel).is_some_and(|e| e.dirty);
+                if unsaved && self.changed_under.insert((page.id, rel.clone())) {
+                    let text = format!(
+                        "{rel} was deleted by another program while it has changes not saved here. Saving will write it again."
+                    );
+                    self.ext.notice(ext::Level::Warn, "Files", text);
+                }
+            }
+            let disk_looks::Looked { root, mut known, fresh: made_or_gone, .. } = looked;
+            let fresh: Vec<String> = made_or_gone.iter().map(|(rel, _)| rel.clone()).collect();
+            if known.is_empty() && fresh.is_empty() {
                 continue;
             }
             // A file git ignores (a log a running server keeps writing) changes nothing git says, and
             // reading git again for each of its writes kept a dozen git processes running all the time.
             let page = &self.pages[i];
             let ignored = |rel: &String| page.git.as_ref().is_some_and(|git| git.ignores(rel));
-            if fresh.iter().chain(&known[i]).any(|rel| !ignored(rel)) {
+            if fresh.iter().chain(&known).any(|rel| !ignored(rel)) {
                 self.pages[i].refresh_git();
             }
-            let rescan = self.pages[i].ready().is_none() || fresh.len() + known[i].len() > ONE_BY_ONE;
-            for rel in fresh.iter().filter(|_| !rescan) {
-                let made = root.join(rel).is_file();
+            let rescan = self.pages[i].ready().is_none() || fresh.len() + known.len() > ONE_BY_ONE;
+            for (rel, made) in made_or_gone.iter().filter(|_| !rescan) {
+                let made = *made;
                 let page = &mut self.pages[i];
                 if !made && page.editors.get(rel).is_some_and(|e| !e.dirty) {
                     page.editors.remove(rel);
@@ -1398,14 +1414,14 @@ impl App {
                 }
             }
             if rescan {
-                let reveal = fresh.iter().find(|rel| root.join(rel).is_file()).cloned();
+                let reveal = made_or_gone.iter().find(|(_, made)| *made).map(|(rel, _)| rel.clone());
                 if self.rescan_quietly(i, reveal) {
                     continue;
                 }
                 self.rescan_later.insert(self.pages[i].id);
-                known[i].truncate(ONE_BY_ONE * 2);
+                known.truncate(ONE_BY_ONE * 2);
             }
-            for rel in std::mem::take(&mut known[i]) {
+            for rel in std::mem::take(&mut known) {
                 let page = &mut self.pages[i];
                 if page.editors.get(&rel).is_some_and(|e| e.dirty) {
                     let theirs = std::fs::read_to_string(root.join(&rel)).ok().map(|text| crate::share::body(&text));
@@ -5618,10 +5634,15 @@ impl App {
             self.pages.iter().filter(|p| !p.is_waiting()).map(|p| (p.root.clone(), !p.only)).collect();
         self.watcher.set_folders(&folders);
         if let Some(batch) = self.watcher.poll() {
-            self.on_disk_changes(batch);
+            self.on_disk_changes_later(batch);
             changed = true;
         }
-        busy |= self.watcher.busy();
+        let looked = self.disk_looks.answers();
+        if !looked.is_empty() {
+            self.take_in_disk_looks(looked);
+            changed = true;
+        }
+        busy |= self.watcher.busy() || self.disk_looks.busy();
         self.watch_churn();
         busy |= self.settle_switches();
         busy |= self.change_when_diffed.is_some();
