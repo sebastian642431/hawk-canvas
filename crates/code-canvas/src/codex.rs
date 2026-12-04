@@ -1032,6 +1032,7 @@ mod shell {
 
 struct Followed {
     offset: u64,
+    discarding: bool,
     session: Session,
     unread: bool,
     grew: Instant,
@@ -1041,7 +1042,14 @@ struct Followed {
 impl Followed {
     fn new(file: &Path) -> Followed {
         let now = Instant::now();
-        Followed { offset: 0, session: Session::of_file(file), unread: false, grew: now, looked: now }
+        Followed {
+            offset: 0,
+            discarding: false,
+            session: Session::of_file(file),
+            unread: false,
+            grew: now,
+            looked: now,
+        }
     }
 }
 
@@ -1097,6 +1105,49 @@ fn last_said(path: &Path) -> Option<Duration> {
     age_of_stamp(&stamp[..stamp.find('"')?])
 }
 
+fn bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: u64) -> std::io::Result<usize> {
+    line.clear();
+    Read::by_ref(reader).take(limit + 1).read_until(b'\n', line)
+}
+
+#[cfg(test)]
+mod bounded_line_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_records_and_retains_the_next_line() {
+        let mut reader = std::io::Cursor::new(b"123456789\nok\n");
+        let mut line = Vec::new();
+        assert_eq!(bounded_line(&mut reader, &mut line, 4).unwrap(), 5);
+        assert_eq!(line, b"12345");
+        assert_eq!(bounded_line(&mut reader, &mut line, 4).unwrap(), 5);
+        assert_eq!(line, b"6789\n");
+        assert_eq!(bounded_line(&mut reader, &mut line, 4).unwrap(), 3);
+        assert_eq!(line, b"ok\n");
+    }
+    #[test]
+    fn an_oversized_record_is_discarded_across_polls() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("hawk-codex-line-{}-{nonce}.jsonl", std::process::id()));
+        let mut followed = Followed::new(&path);
+        let mut heard = Vec::new();
+        std::fs::write(&path, vec![b'x'; LONGEST_LINE as usize + 1]).unwrap();
+        read_lines(&path, &mut followed, LONGEST_LINE + 1, &mut heard, false);
+        assert!(followed.discarding);
+        let valid = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"kept\"}}\n";
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"tail\n").unwrap();
+        std::io::Write::write_all(&mut file, valid).unwrap();
+        let length = file.metadata().unwrap().len();
+        drop(file);
+        read_lines(&path, &mut followed, length, &mut heard, false);
+        assert!(!followed.discarding);
+        assert_eq!(followed.offset, length);
+        assert_eq!(followed.session.task, "kept");
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 fn read_lines(path: &Path, followed: &mut Followed, upto: u64, heard: &mut Vec<Value>, silent: bool) {
     let Ok(mut file) = File::open(path) else { return };
     if upto <= followed.offset || file.seek(SeekFrom::Start(followed.offset)).is_err() {
@@ -1106,15 +1157,17 @@ fn read_lines(path: &Path, followed: &mut Followed, upto: u64, heard: &mut Vec<V
     let mut line = Vec::new();
     let mut withheld: Option<(Value, Duration)> = None;
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
+        match bounded_line(&mut reader, &mut line, LONGEST_LINE) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        if line.last() != Some(&b'\n') {
-            if line.len() as u64 > LONGEST_LINE {
-                followed.offset += line.len() as u64;
-            }
+        let ended = line.last() == Some(&b'\n');
+        if followed.discarding || line.len() as u64 > LONGEST_LINE {
+            followed.offset += line.len() as u64;
+            followed.discarding = !ended;
+            continue;
+        }
+        if !ended {
             break;
         }
         followed.offset += line.len() as u64;

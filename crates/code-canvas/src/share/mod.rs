@@ -85,9 +85,72 @@ pub fn local_address() -> String {
     asked.map_or("127.0.0.1".to_string(), |address| address.ip().to_string())
 }
 
+const INCOMING_PEER: usize = 64 << 20;
+const INCOMING_TOTAL: usize = 256 << 20;
+static INCOMING: AtomicUsize = AtomicUsize::new(0);
+
+struct Incoming {
+    peer: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.peer.fetch_sub(self.bytes, Ordering::Relaxed);
+        INCOMING.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn reserve(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|next| *next <= limit)
+        })
+        .is_ok()
+}
+
+fn incoming_size(msg: &Msg) -> io::Result<usize> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, msg).map_err(io::Error::other)?;
+    Ok(count.0.saturating_mul(8).saturating_add(128))
+}
+
+fn receive(net: &Sender<Net>, id: u32, msg: Msg, peer: &Arc<AtomicUsize>) -> io::Result<()> {
+    let bytes = incoming_size(&msg)?;
+    if bytes > INCOMING_PEER {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "incoming message exceeds the peer budget"));
+    }
+    let started = Instant::now();
+    loop {
+        if reserve(peer, bytes, INCOMING_PEER) {
+            if reserve(&INCOMING, bytes, INCOMING_TOTAL) {
+                let charge = Incoming { peer: peer.clone(), bytes };
+                return net
+                    .send(Net::Got(id, msg, charge))
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed"));
+            }
+            peer.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        if started.elapsed() >= STUCK {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "incoming session queue stayed full"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 enum Net {
     Open(u32, Sender<Option<Msg>>, Arc<AtomicUsize>),
-    Got(u32, Msg),
+    Got(u32, Msg, Incoming),
     Closed(u32, String),
     Room(Invite),
     Lost(String),
@@ -187,8 +250,9 @@ fn serve(stream: TcpStream, id: u32, secret: [u8; 16], hello: Option<Msg>, net: 
         let (out, queued) = mpsc::channel::<Option<Msg>>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let _ = net.send(Net::Open(id, out, waiting.clone()));
+        let incoming = Arc::new(AtomicUsize::new(0));
         if let Some(first) = first {
-            let _ = net.send(Net::Got(id, first));
+            receive(&net, id, first, &incoming)?;
         }
         crate::ext::wake_ui();
         let mut writing = stream.try_clone()?;
@@ -212,9 +276,7 @@ fn serve(stream: TcpStream, id: u32, secret: [u8; 16], hello: Option<Msg>, net: 
         });
         loop {
             let msg = wire::read_msg(&mut stream, &mut seal_in)?;
-            if net.send(Net::Got(id, msg)).is_err() {
-                return Ok(());
-            }
+            receive(&net, id, msg, &incoming)?;
             crate::ext::wake_ui();
         }
     };
@@ -724,13 +786,22 @@ impl Session {
 
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        while let Ok(net) = self.net.try_recv() {
+        let started = Instant::now();
+        for _ in 0..64 {
+            if started.elapsed() >= Duration::from_millis(4) {
+                crate::ext::wake_ui();
+                break;
+            }
+            let Ok(net) = self.net.try_recv() else { return events };
             match net {
                 Net::Open(id, out, waiting) => {
                     self.conns.push(Conn { id, out, waiting, greeted: !self.host });
                 }
                 Net::Closed(id, why) => self.gone(id, why, &mut events),
-                Net::Got(id, msg) => self.got(id, msg, &mut events),
+                Net::Got(id, msg, charge) => {
+                    self.got(id, msg, &mut events);
+                    drop(charge);
+                }
                 Net::Room(mut invite) => {
                     invite.secret = *held(&self.secret);
                     self.invite = Some(invite);
@@ -743,6 +814,7 @@ impl Session {
                 }
             }
         }
+        crate::ext::wake_ui();
         events
     }
 
@@ -920,6 +992,35 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "nothing arrived: {all:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn incoming_budgets_release_on_receive_and_disconnect() {
+        let peer = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        receive(&tx, 1, Msg::Still, &peer).unwrap();
+        assert!(peer.load(Ordering::Relaxed) > 0);
+        drop(rx.recv().unwrap());
+        assert_eq!(peer.load(Ordering::Relaxed), 0);
+        drop(rx);
+        assert!(receive(&tx, 1, Msg::Still, &peer).is_err());
+        assert_eq!(peer.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reservations_do_not_exceed_limits_or_wrap() {
+        let used = AtomicUsize::new(8);
+        assert!(reserve(&used, 2, 10));
+        assert!(!reserve(&used, 1, 10));
+        assert!(!reserve(&used, usize::MAX, usize::MAX));
+        assert_eq!(used.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn metadata_is_charged_to_the_incoming_budget() {
+        let small = Msg::Bye { why: String::new() };
+        let large = Msg::Bye { why: "x".repeat(4096) };
+        assert!(incoming_size(&large).unwrap() >= incoming_size(&small).unwrap() + 4096);
     }
 
     #[test]
