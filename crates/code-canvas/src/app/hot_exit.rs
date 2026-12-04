@@ -140,6 +140,7 @@ impl App {
         let title = format!("{name} was changed by another program");
         let text =
             "It has changes you have not saved here, and what the other program wrote cannot be merged with them.";
+        log::info!("{title}: Keep mine, Take disk or Compare");
         let about = ui::Asked::DiskChanged { folder: page.root.clone(), path: rel.to_string() };
         let mut ask = ui::Ask::new(about, &title, text.to_string())
             .choice("Keep mine", ui::ChoiceLook::Main, ui::Answer::Yes)
@@ -167,8 +168,12 @@ impl App {
                 }
             }
             ui::Answer::Third => {
+                let disk = std::fs::read(self.pages[index].root.join(&path))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
                 self.switch_to(index);
-                self.apply(Action::FocusDiff(path, crate::page::DiffSide::All));
+                self.pages[index].focus_compare(&path, disk);
+                self.request_redraw();
             }
             ui::Answer::Cancel => {}
         }

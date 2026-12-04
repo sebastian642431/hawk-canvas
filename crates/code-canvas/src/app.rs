@@ -5300,6 +5300,25 @@ impl App {
                 }
                 self.last_input = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or(self.last_input);
             }
+            Step::Rewrite(what) => {
+                let (rel, text) = what.split_once(' ').unwrap_or((what.as_str(), ""));
+                let file = self.pages.get(self.active).map(|page| page.root.join(rel));
+                let text = text.replace("\\n", "\n");
+                let mut body: Vec<u8> = Vec::new();
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find("\\x") {
+                    body.extend_from_slice(&rest.as_bytes()[..at]);
+                    let byte = rest.get(at + 2..at + 4).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                    body.push(byte.unwrap_or(b'?'));
+                    rest = rest.get(at + 4..).unwrap_or("");
+                }
+                body.extend_from_slice(rest.as_bytes());
+                body.push(b'\n');
+                if file.is_none_or(|file| std::fs::write(file, body).is_err()) {
+                    log::warn!("script: cannot rewrite '{rel}'");
+                }
+                self.last_input = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or(self.last_input);
+            }
             Step::Remove(rel) => {
                 let file = self.pages.get(self.active).map(|page| page.root.join(&rel));
                 if file.is_none_or(|file| std::fs::remove_file(file).is_err()) {

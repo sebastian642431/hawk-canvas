@@ -1221,6 +1221,31 @@ mod tests {
     }
 
     #[test]
+    fn what_another_program_wrote_on_the_same_line_joins_what_was_typed_there() {
+        for theirs in [
+            "theirs replaced the first line
+second of a
+",
+            "first of X
+second of a
+",
+            "",
+        ] {
+            let mut e = Editor::open(
+                "a.txt".into(),
+                "first of a
+second of a
+",
+            );
+            at(&mut e, 0, 0);
+            e.insert("MINE");
+            assert!(e.take_in(theirs).is_some(), "{theirs:?} merges");
+            assert!(e.display_source().contains("MINE"), "what was typed is kept");
+            assert!(e.dirty);
+        }
+    }
+
+    #[test]
     fn what_another_program_wrote_joins_what_is_not_saved() {
         let mut e = Editor::open("a.txt".into(), "one\ntwo\nthree\n");
         at(&mut e, 1, 3);

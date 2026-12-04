@@ -22,5 +22,4 @@ wait 400
 find close
 quit
 wait 1200
-answer Save and close
 wait 800

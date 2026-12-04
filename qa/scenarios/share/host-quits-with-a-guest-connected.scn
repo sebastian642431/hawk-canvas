@@ -1,4 +1,4 @@
-title: The host closes the app with a guest connected and text of the guest not saved: the host is asked, the guest is told, and joining again fails cleanly
+title: The host closes the app with a guest connected and text of the guest not saved: the host closes without a question, the guest is told, and joining again fails cleanly
 prefs: {"autosave": false}
 folders: share-text
 limit: 75
@@ -11,9 +11,8 @@ share start writers
 wait 10000
 quit
 wait 1200
-mark host-asked
+mark host-closed
 wait 800
-answer Close without saving
 wait 1500
 === guest
 wait 2500

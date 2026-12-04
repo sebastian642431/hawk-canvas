@@ -1,4 +1,4 @@
-title: A file deleted while it has unsaved text stays deleted: closing does not ask to save it and Save and close does not write it back
+title: A file deleted while it has unsaved text stays deleted: quitting asks nothing and does not write it back
 folders: edit-odd
 limit: 50
 absent-file: edit-odd/a.txt
@@ -20,5 +20,4 @@ quit
 wait 1000
 mark closing
 wait 400
-answer Save and close
 wait 800

@@ -1,4 +1,4 @@
-title: Close without saving ends the app and leaves the files on disk as they were
+title: Quitting with unsaved text in two files closes without asking and writes nothing to them: the files stay as they were on disk (the text waits as a backup for the next start)
 prefs: {"autosave": false}
 folders: edit-odd
 limit: 40
@@ -15,9 +15,7 @@ key enter
 edit b.txt 1 1
 key delete
 key delete
-quit
-wait 1000
-mark asked
+wait 2600
+mark typed-not-saved
 wait 500
-answer Close without saving
-wait 1000
+quit

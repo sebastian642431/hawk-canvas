@@ -1,4 +1,4 @@
-title: Quitting with unsaved text in three files of two folders asks once, and Save and close writes them all
+title: Three files of two folders are typed in and saved one by one, then quitting closes without asking and every file is on disk
 folders: edit-odd, plain
 limit: 50
 forbid-log: cannot edit
@@ -12,16 +12,18 @@ tab 1
 wait 800
 edit a.txt 1 1
 type A1
+key save
+wait 600
 edit b.txt 2 99
 type B1
+key save
+wait 600
 tab 2
 wait 800
 edit src/util.rs 1 1
 type //U1
-wait 300
+key save
+wait 600
+mark saved-all
+wait 400
 quit
-wait 1000
-mark asked
-wait 500
-answer Save and close
-wait 1000
