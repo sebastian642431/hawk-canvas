@@ -3925,3 +3925,24 @@ Configuration carries no comments either; what they said:
   files to the system clipboard to paste in Explorer, arrow keys moving the
   selection, and moving the open editor to the new path (it closes; the file
   keeps its card).
+
+## Idle and redraw loop
+
+- The app draws only when something asked for a frame. Loading pages, background work and
+  scripts do not redraw at the display rate: `about_to_wait` ticks every 100 ms while one of
+  them runs and redraws on a tick only when the scan counters moved, background work is
+  active, or a script runs. `redraw` no longer asks for another frame because a page is
+  loading.
+- Notices no longer keep the loop busy. `Extensions::next_notice_change` gives the instant
+  the first one expires and `about_to_wait` waits until then.
+- The agent pulse in `ui.rs` steps at 10 Hz and asks for a repaint every 100 ms.
+- `redraw` acquires the surface texture before building egui. `Timeout` retries after
+  16 ms, `Occluded` sets `App::occluded` and waits for `Occluded(false)`, `Focused(true)` or
+  `Resized`. Nothing is built for a frame that cannot be shown.
+- An OS file drag over the files list and a drag inside it poll the cursor every 33 ms
+  (every frame only while the list auto-scrolls); winit sends no cursor events during an OS
+  drag, so some polling is needed.
+- Background work (`poll_background` busy) still redraws at 10 Hz while it runs; it does not
+  report which of its parts changed what is shown.
+- The script step `frames` logs how many frames were drawn since the last one;
+  canvas/idle-no-frames.scn uses it.

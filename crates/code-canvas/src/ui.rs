@@ -4898,7 +4898,7 @@ fn agent_trails(ctx: &egui::Context, painter: &egui::Painter, st: &UiState, canv
 fn agent_marks(ctx: &egui::Context, painter: &egui::Painter, st: &mut UiState, canvas: Rect) {
     load_faces(ctx, st);
     agent_trails(ctx, painter, st, canvas);
-    let beat = (ctx.input(|i| i.time) * 4.0).sin() as f32 * 0.5 + 0.5;
+    let beat = (((ctx.input(|i| i.time) * 10.0).floor() / 10.0) * 4.0).sin() as f32 * 0.5 + 0.5;
     let pointer = ctx
         .pointer_hover_pos()
         .filter(|at| canvas.contains(*at) && !st.floating.iter().any(|taken| taken.contains(*at)));
@@ -4934,7 +4934,7 @@ fn agent_marks(ctx: &egui::Context, painter: &egui::Painter, st: &mut UiState, c
         name_tag(painter, center + Vec2::new(-14.0, 18.0), &tag, tint);
     }
     if st.agent_marks.iter().any(|mark| mark.busy) {
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
