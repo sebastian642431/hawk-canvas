@@ -80,7 +80,10 @@ pub fn load_state() -> State {
 }
 
 pub fn save_state(state: &State) {
-    if let Err(why) = std::fs::write(data("github.json"), serde_json::to_string_pretty(state).unwrap_or_default()) {
+    if let Err(why) = crate::files::write_atomic(
+        &data("github.json"),
+        serde_json::to_string_pretty(state).unwrap_or_default().as_bytes(),
+    ) {
         log::warn!("the state of the settings sync could not be kept: {why}");
     }
 }
@@ -147,7 +150,7 @@ pub fn plan(here: &Files, there: Option<&Files>, last: &str) -> Plan {
 pub fn write_down(files: &Files, held: &[&str]) -> Extensions {
     for name in KEPT.into_iter().filter(|name| !held.contains(name)) {
         if let Some(text) = files.get(name).filter(|text| serde_json::from_str::<Value>(text).is_ok()) {
-            if let Err(why) = std::fs::write(data(name), text) {
+            if let Err(why) = crate::files::write_atomic(&data(name), text.as_bytes()) {
                 log::warn!("{name} from GitHub could not be written: {why}");
             }
         }
@@ -156,7 +159,8 @@ pub fn write_down(files: &Files, held: &[&str]) -> Extensions {
 }
 
 pub fn keep_token(token: &str) {
-    let kept = protect(token.as_bytes()).and_then(|sealed| std::fs::write(data("github.token"), sealed).ok());
+    let kept =
+        protect(token.as_bytes()).and_then(|sealed| crate::files::write_atomic(&data("github.token"), &sealed).ok());
     if kept.is_none() {
         log::warn!("the GitHub sign-in could not be kept on this computer");
     }

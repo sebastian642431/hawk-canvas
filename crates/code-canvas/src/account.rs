@@ -40,7 +40,7 @@ fn face_of(user: &str) -> Option<egui::ColorImage> {
         agent.get(&url).header("User-Agent", concat!("hawk-canvas/", env!("CARGO_PKG_VERSION"))).call().ok()?;
     let bytes = answer.body_mut().read_to_vec().ok()?;
     let face = picture(&bytes)?;
-    let _ = std::fs::write(kept, &bytes);
+    let _ = crate::files::write_atomic(&kept, &bytes);
     Some(face)
 }
 

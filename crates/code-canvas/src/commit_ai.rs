@@ -39,7 +39,7 @@ pub fn load() -> Settings {
 pub fn save(settings: &Settings) {
     let result = serde_json::to_string_pretty(settings)
         .map_err(std::io::Error::other)
-        .and_then(|json| std::fs::write(path(), json));
+        .and_then(|json| crate::files::write_atomic(&path(), json.as_bytes()));
     if let Err(e) = result {
         log::warn!("could not save the commit message settings: {e}");
     }

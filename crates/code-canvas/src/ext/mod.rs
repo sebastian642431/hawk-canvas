@@ -1387,8 +1387,10 @@ impl Extensions {
 
     fn save_offered(&self) {
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ =
-            std::fs::write(self.dir.join("defaults.json"), serde_json::to_string(&self.offered).unwrap_or_default());
+        let _ = crate::files::write_atomic(
+            &self.dir.join("defaults.json"),
+            serde_json::to_string(&self.offered).unwrap_or_default().as_bytes(),
+        );
     }
 
     pub fn install(&mut self, namespace: &str, name: &str) {
@@ -1432,7 +1434,10 @@ impl Extensions {
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let list: Vec<&String> = self.disabled.iter().collect();
-        let _ = std::fs::write(self.dir.join("disabled.json"), serde_json::to_string(&list).unwrap_or_default());
+        let _ = crate::files::write_atomic(
+            &self.dir.join("disabled.json"),
+            serde_json::to_string(&list).unwrap_or_default().as_bytes(),
+        );
         self.restart_host();
     }
 
