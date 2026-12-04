@@ -118,7 +118,7 @@ fn main() {
     let placed: u32 = moved.iter().map(|r| r.end - r.start).sum();
     println!(
         "typing a character in place: lines {splice_ms:.3} ms + layout {laid_ms:.3} ms ({placed} boxes), off the keystroke: analysis on the worker {worker_ms:.2} ms, then symbols and imports {index_ms:.3} ms{}",
-        same(&repo, &layout, &found, check)
+        same(&repo, &layout, &filter, &found, check)
     );
 
     let body: String = (0..20_000).map(|i| format!("    let v{i} = compute({i}) + other_value;\n")).collect();
