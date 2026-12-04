@@ -300,6 +300,7 @@ pub struct App {
     /// change once the card shows that side (or after a while, if it never does).
     change_when_diffed: Option<(u32, String, crate::page::DiffSide, Instant)>,
     text_checked: Instant,
+    offload: crate::offload::Offload,
     show_when_read: Option<Awaited>,
     back: Vec<Place>,
     forward: Vec<Place>,
@@ -471,6 +472,7 @@ impl App {
             change_turn: None,
             change_when_diffed: None,
             text_checked: Instant::now(),
+            offload: Default::default(),
             show_when_read: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -711,25 +713,37 @@ impl App {
             }
             Err(why) if why.is_empty() => {}
             Err(why) => {
-                if !self.show_dropped(&already_there, "was already in") {
-                    self.ext.notice(ext::Level::Warn, "files", format!("\"{shown}\" was not copied: {why}."));
-                }
+                let otherwise = format!("\"{shown}\" was not copied: {why}.");
+                self.show_dropped(&already_there, "was already in", Some(otherwise));
             }
         }
         self.request_redraw();
     }
 
-    fn show_dropped(&mut self, target: &Path, arrival: &str) -> bool {
-        if !target.is_file() {
+    fn show_dropped(&mut self, target: &Path, arrival: &str, otherwise: Option<String>) {
+        let inside = self.locate_file(target).map(|(i, rel)| (self.pages[i].id, self.pages[i].root.clone(), rel));
+        self.offload.drops.check(target.to_path_buf(), arrival, inside, otherwise);
+    }
+
+    fn dropped_checked(&mut self) {
+        for dropped in self.offload.drops.take() {
+            if !self.dropped_shown(&dropped) {
+                if let Some(otherwise) = dropped.otherwise {
+                    self.ext.notice(ext::Level::Warn, "files", otherwise);
+                }
+            }
+        }
+    }
+
+    fn dropped_shown(&mut self, dropped: &crate::offload::Dropped) -> bool {
+        if !dropped.is_file {
             return false;
         }
-        let inside = self.locate_file(target);
-        if let Some((i, _)) = &inside {
-            self.pages[*i].refresh_git();
+        if let Some(page) = self.pages.iter_mut().find(|p| Some(p.id) == dropped.page) {
+            page.refresh_git();
         }
-        let unlisted =
-            inside.is_some_and(|(i, rel)| crate::git::not_ignored(&self.pages[i].root, vec![rel]).is_empty());
-        let opened = self.open_media(target);
+        let (target, arrival, unlisted) = (dropped.target.as_path(), dropped.arrival.as_str(), dropped.ignored);
+        let opened = self.play_media(target);
         if !unlisted && !opened {
             return false;
         }
@@ -759,7 +773,7 @@ impl App {
         for (target, result) in arrived {
             match result {
                 Ok(()) => {
-                    self.show_dropped(&target, "is now in");
+                    self.show_dropped(&target, "is now in", None);
                 }
                 Err(why) => {
                     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2825,7 +2839,11 @@ impl App {
     }
 
     fn open_media(&mut self, path: &Path) -> bool {
-        let Some(kind) = crate::media::kind(path).filter(|_| path.is_file()) else { return false };
+        path.is_file() && self.play_media(path)
+    }
+
+    fn play_media(&mut self, path: &Path) -> bool {
+        let Some(kind) = crate::media::kind(path) else { return false };
         let played = canvas_core::scan::media_kind(&path.to_string_lossy()).is_some_and(|what| what != "picture");
         if played && self.playing.as_deref() != Some(path) {
             self.webviews.allow_file(path);
@@ -5721,34 +5739,18 @@ impl App {
             self.find_refresh(false);
             changed = true;
         }
-        let budget = crate::page::text_budget();
-        if self.text_checked.elapsed() > Duration::from_secs(2) {
+        let trim = self.text_checked.elapsed() > Duration::from_secs(2);
+        if trim {
             self.text_checked = Instant::now();
-            if canvas_core::scan::loaded_text_bytes() > budget {
-                let share = budget / self.pages.len().max(1);
-                let freed: usize =
-                    self.pages.iter_mut().filter_map(Page::ready_mut).map(|r| r.repo.trim_text(share)).sum();
-                log::debug!("text over its budget: {} MB let go", freed >> 20);
-            }
         }
         let idle = self.drag.is_none() && self.last_input.elapsed() > Duration::from_millis(400);
-        let share = (budget / self.pages.len().max(1)) as u64;
-        for page in self.pages.iter_mut().filter(|page| idle && page.target.is_none()) {
-            let (at, batch) = (page.warm_at, page.warm_batch);
-            let Some(r) = page.ready().filter(|r| at < r.repo.files.len() && r.repo.text_bytes / 3 * 4 < share) else {
-                continue;
-            };
-            let started = Instant::now();
-            page.warm_at = r.repo.warm(at, batch);
-            let took = started.elapsed();
-            page.warm_batch = match took.as_millis() {
-                0..=5 => (batch * 2).min(8192),
-                14.. => (batch / 2).max(64),
-                _ => batch,
-            };
-            busy = true;
-            break;
+        let step = self.offload.text.step(&mut self.pages, crate::page::text_budget(), trim, idle);
+        changed |= step.redraw;
+        busy |= step.busy;
+        if step.more {
+            crate::ext::wake_ui();
         }
+        self.dropped_checked();
         busy |= self.follow_now();
         if changed {
             self.request_redraw();
@@ -6574,6 +6576,10 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: winit::event::StartCause) {
+        self.offload.stall.begin();
+    }
+
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {}
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -7007,6 +7013,7 @@ impl ApplicationHandler for App {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
+        self.offload.stall.end();
     }
 }
 

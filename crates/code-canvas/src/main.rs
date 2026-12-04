@@ -31,6 +31,7 @@ mod keys;
 mod markdown;
 mod media;
 mod models;
+mod offload;
 mod overlay;
 mod page;
 mod paths;
