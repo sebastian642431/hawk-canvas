@@ -264,12 +264,24 @@ impl TextLayer {
         buffer
     }
 
-    fn label_buffer(&mut self, l: &Label) -> u64 {
+    fn take_shape_budget(&mut self) -> bool {
+        if take_shape_slot(&mut self.chunks_shaped_last_frame) {
+            true
+        } else {
+            self.pending = true;
+            false
+        }
+    }
+
+    fn label_buffer(&mut self, l: &Label) -> Option<u64> {
         let key = label_key(l.text, l.size, l.color, l.bold);
         let frame = self.frame;
         if let Some(c) = self.labels.get_mut(&key) {
             c.last_used = frame;
-            return key;
+            return Some(key);
+        }
+        if !self.take_shape_budget() {
+            return None;
         }
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(l.size, (l.size * 1.3).ceil()));
         buffer.set_wrap(Wrap::None);
@@ -281,12 +293,12 @@ impl TextLayer {
         buffer.set_text(l.text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         self.labels.insert(key, Cached { buffer, last_used: frame });
-        key
+        Some(key)
     }
 
     pub fn measure(&mut self, text: &str, size: f32, bold: bool) -> f32 {
         let l = Label { text, left: 0.0, top: 0.0, size, color: theme::get().ui_text, max_w: f32::MAX, bold };
-        let key = self.label_buffer(&l);
+        let Some(key) = self.label_buffer(&l) else { return text.chars().count() as f32 * size };
         self.labels[&key].buffer.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
     }
 
@@ -305,12 +317,10 @@ impl TextLayer {
         let frame = self.frame;
         self.viewport.update(queue, Resolution { width: resolution[0], height: resolution[1] });
 
-        let mut budget = NEW_CHUNKS_PER_FRAME;
-        self.pending = false;
         let mut areas_code: Vec<(ChunkKey, f32, f32, f32, TextBounds)> = Vec::new();
         let mut areas_numbers: Vec<(ChunkKey, f32, f32, f32, TextBounds)> = Vec::new();
         for c in code {
-            if c.lines.is_empty() {
+            if c.lines.is_empty() || c.clip[3] <= c.clip[1] {
                 continue;
             }
             let first_chunk = c.lines.start / CHUNK_LINES;
@@ -325,36 +335,38 @@ impl TextLayer {
                         file: if own { c.file_index as u32 } else { u32::MAX },
                         chunk: chunk as u32,
                     };
-                    if !self.numbers.contains_key(&key) {
+                    if !self.numbers.contains_key(&key) && self.take_shape_budget() {
                         let buffer = self.shape_numbers(c.file, chunk, c.wrap);
                         self.numbers.insert(key, Cached { buffer, last_used: frame });
                     }
                     if let Some(shaped) = self.numbers.get_mut(&key) {
                         shaped.last_used = frame;
+                        let bounds = TextBounds { left, top: c.clip[1], right, bottom };
+                        areas_numbers.push((key, left as f32, top, c.zoom, bounds));
                     }
-                    let bounds = TextBounds { left, top: c.clip[1], right, bottom };
-                    areas_numbers.push((key, left as f32, top, c.zoom, bounds));
+                }
+                if c.clip[2] <= c.clip[0] {
+                    continue;
                 }
                 let key = ChunkKey { page: c.page, file: c.file_index as u32, chunk: chunk as u32 };
                 if let Some(e) = self.chunks.get_mut(&key) {
                     e.last_used = frame;
-                } else if let (true, Some(cache)) = (budget > 0, tokens.as_deref_mut()) {
-                    budget -= 1;
+                } else if let Some(cache) = tokens.as_deref_mut() {
+                    if !self.take_shape_budget() {
+                        continue;
+                    }
                     let toks = cache.chunk(c.file_index, c.file, chunk);
                     let buffer = self.shape_chunk(c.file, chunk, toks, c.wrap);
                     self.chunks.insert(key, Cached { buffer, last_used: frame });
                 } else {
-                    self.pending = true;
                     continue;
                 }
                 let bounds = TextBounds { left: c.clip[0], top: c.clip[1], right: c.clip[2], bottom: c.clip[3] };
                 areas_code.push((key, c.left, top, c.zoom, bounds));
             }
         }
-        self.chunks_shaped_last_frame = NEW_CHUNKS_PER_FRAME - budget;
-
-        let world_keys: Vec<u64> = world_labels.iter().map(|l| self.label_buffer(l)).collect();
-        let ui_keys: Vec<u64> = ui_labels.iter().map(|l| self.label_buffer(l)).collect();
+        let world_keys: Vec<Option<u64>> = world_labels.iter().map(|l| self.label_buffer(l)).collect();
+        let ui_keys: Vec<Option<u64>> = ui_labels.iter().map(|l| self.label_buffer(l)).collect();
 
         fn label_area<'b>(buf: &'b Buffer, l: &Label) -> TextArea<'b> {
             let right = if l.max_w.is_finite() { (l.left + l.max_w) as i32 } else { i32::MAX };
@@ -400,10 +412,15 @@ impl TextLayer {
             });
         }
         for (l, k) in world_labels.iter().zip(&world_keys) {
-            world_areas.push(label_area(&self.labels[k].buffer, l));
+            if let Some(k) = k {
+                world_areas.push(label_area(&self.labels[k].buffer, l));
+            }
         }
-        let mut ui_areas: Vec<TextArea> =
-            ui_labels.iter().zip(&ui_keys).map(|(l, k)| label_area(&self.labels[k].buffer, l)).collect();
+        let mut ui_areas: Vec<TextArea> = ui_labels
+            .iter()
+            .zip(&ui_keys)
+            .filter_map(|(l, k)| k.map(|k| label_area(&self.labels[&k].buffer, l)))
+            .collect();
         if let Some(s) = strip {
             let chunk = s.line / CHUNK_LINES;
             let key = ChunkKey { page: s.page, file: s.file_index as u32, chunk: chunk as u32 };
@@ -461,6 +478,8 @@ impl TextLayer {
     }
 
     pub(crate) fn end_frame(&mut self) {
+        self.chunks_shaped_last_frame = 0;
+        self.pending = false;
         if finish_text_frame(&mut self.frame) {
             self.atlas.trim();
             let frame = self.frame;
@@ -490,6 +509,14 @@ impl TextLayer {
     }
 }
 
+fn take_shape_slot(shaped: &mut usize) -> bool {
+    if *shaped >= NEW_CHUNKS_PER_FRAME {
+        return false;
+    }
+    *shaped += 1;
+    true
+}
+
 fn finish_text_frame(frame: &mut u64) -> bool {
     *frame += 1;
     frame.is_multiple_of(60)
@@ -498,6 +525,22 @@ fn finish_text_frame(frame: &mut u64) -> bool {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn shaping_budget_is_shared_by_labels_numbers_code_and_panes() {
+        let mut shaped = 0;
+        for _pane in 0..2 {
+            for _kind in 0..3 {
+                for _ in 0..2 {
+                    assert!(take_shape_slot(&mut shaped));
+                }
+            }
+        }
+        assert!(!take_shape_slot(&mut shaped));
+        assert_eq!(shaped, NEW_CHUNKS_PER_FRAME);
+        shaped = 0;
+        assert!(take_shape_slot(&mut shaped));
+    }
 
     #[test]
     fn panes_share_one_age_and_maintenance_runs_every_sixty_frames() {
