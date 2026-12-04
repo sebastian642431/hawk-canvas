@@ -636,7 +636,7 @@ enum Job {
 }
 
 enum Pending {
-    Format(PathBuf, bool),
+    Format(PathBuf, bool, u64),
     Command(String),
     Webview(String),
     Hover(PathBuf, u32, u32),
@@ -754,6 +754,7 @@ pub struct Extensions {
     open: Vec<PathBuf>,
     focused: Option<PathBuf>,
     pending: HashMap<u64, Pending>,
+    revisions: HashMap<PathBuf, u64>,
     next_request: u64,
     jobs_tx: Sender<Job>,
     jobs_rx: Receiver<Job>,
@@ -1145,6 +1146,7 @@ impl Extensions {
             open: Vec::new(),
             focused: None,
             pending: HashMap::new(),
+            revisions: HashMap::new(),
             next_request: 1,
             jobs_tx,
             jobs_rx,
@@ -1581,8 +1583,17 @@ impl Extensions {
         if !self.open.iter().any(|p| p == path) {
             self.open.push(path.to_path_buf());
         }
+        self.bump_revision(path);
         self.send(json!({ "type": "edit", "path": path, "text": text }));
         self.lenses_edited(path);
+    }
+
+    fn bump_revision(&mut self, path: &Path) {
+        *self.revisions.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
+
+    fn revision(&self, path: &Path) -> u64 {
+        self.revisions.get(path).copied().unwrap_or(0)
     }
 
     pub fn file_changed(&mut self, path: &Path) {
@@ -1608,7 +1619,7 @@ impl Extensions {
         self.focused = Some(path.to_path_buf());
         let id = self.next_request;
         self.next_request += 1;
-        self.pending.insert(id, Pending::Format(path.to_path_buf(), false));
+        self.pending.insert(id, Pending::Format(path.to_path_buf(), false, self.revision(path)));
         self.send(json!({ "type": "request", "id": id, "method": "format", "params": { "path": path } }));
     }
 
@@ -1618,7 +1629,7 @@ impl Extensions {
         }
         let id = self.next_request;
         self.next_request += 1;
-        self.pending.insert(id, Pending::Format(path.to_path_buf(), true));
+        self.pending.insert(id, Pending::Format(path.to_path_buf(), true, self.revision(path)));
         self.send(
             json!({ "type": "request", "id": id, "method": "format", "params": { "path": path, "onSave": true } }),
         );
@@ -2142,8 +2153,8 @@ impl Extensions {
             "openExternal" => self.log_line(&format!("[host] link not opened: {}", s("url"))),
             "reply" => {
                 let id = m.get("id").and_then(Value::as_u64).unwrap_or(0);
-                let (path, quiet) = match self.pending.remove(&id) {
-                    Some(Pending::Format(path, quiet)) => (path, quiet),
+                let (path, quiet, asked_at) = match self.pending.remove(&id) {
+                    Some(Pending::Format(path, quiet, at)) => (path, quiet, at),
                     Some(Pending::View(asked)) => {
                         self.on_view_reply(id, asked, m);
                         return;
@@ -2232,6 +2243,18 @@ impl Extensions {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if let Some(error) = m.get("error").and_then(Value::as_str) {
                     self.notice(Level::Warn, "Format", format!("{name}: {error}"));
+                    return;
+                }
+                if self.revision(&path) != asked_at
+                    || m.get("result").and_then(|r| r.get("stale")).and_then(Value::as_bool) == Some(true)
+                {
+                    if !quiet {
+                        self.notice(
+                            Level::Info,
+                            "Format",
+                            format!("{name} changed while it was being formatted; nothing was written"),
+                        );
+                    }
                     return;
                 }
                 if quiet {

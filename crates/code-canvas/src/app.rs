@@ -250,7 +250,7 @@ pub struct App {
     last_save: Instant,
     ext: Extensions,
     symbols_stale: Option<Instant>,
-    unsent_edit: Option<(PathBuf, Instant)>,
+    unsent_edit: HashMap<PathBuf, Instant>,
     typed: Option<Instant>,
     heads: HashMap<PathBuf, Option<String>>,
     heads_read: Option<Instant>,
@@ -416,7 +416,7 @@ impl App {
             ext,
             symbols_stale: None,
             grammars: Default::default(),
-            unsent_edit: None,
+            unsent_edit: HashMap::new(),
             typed: None,
             heads: HashMap::new(),
             heads_read: None,
@@ -1416,7 +1416,7 @@ impl App {
                             self.completion = None;
                         }
                         self.symbols_stale = Some(Instant::now());
-                        self.unsent_edit = Some((root.join(&rel), Instant::now()));
+                        self.unsent_edit.insert(root.join(&rel), Instant::now());
                         if count > 0 && self.merged_in.insert((page.id, rel.clone())) {
                             let text = format!(
                                 "{rel} was changed by another program while it has changes not saved here: what it wrote is in the text now, with yours, and the file is still not saved."
@@ -1904,7 +1904,8 @@ impl App {
             page.want_head(&file.rel);
             page.preview_unsaved();
             let now = Instant::now();
-            (self.symbols_stale, self.unsent_edit, self.typed) = (Some(now), Some((path, now)), Some(now));
+            (self.symbols_stale, self.typed) = (Some(now), Some(now));
+            self.unsent_edit.insert(path, now);
         }
         if written {
             self.pages[index].refresh_git();
@@ -2029,7 +2030,7 @@ impl App {
             self.versions_due.push(id);
         }
         self.symbols_stale = Some(Instant::now());
-        self.unsent_edit = Some((page.root.join(&rel), Instant::now()));
+        self.unsent_edit.insert(page.root.join(&rel), Instant::now());
         self.typed = Some(Instant::now());
         self.offer_checker(&rel);
         if self.ui.find.as_ref().is_some_and(|find| find.mode == ui::FindIn::File) {
@@ -2330,6 +2331,7 @@ impl App {
             return false;
         }
         editor.mark_saved();
+        self.unsent_edit.remove(&path);
         self.changed_under.remove(&(page.id, rel.to_string()));
         self.merged_in.remove(&(page.id, rel.to_string()));
         log::info!("saved {}", path.display());
@@ -2377,7 +2379,6 @@ impl App {
             self.ask_overwrite(index, &rel);
         }
         if saved {
-            self.unsent_edit = None;
             self.symbols_stale = None;
         }
         self.request_redraw();
@@ -2446,7 +2447,9 @@ impl App {
         }
         if !dropped.is_empty() {
             page.preview_unsaved();
-            self.unsent_edit = None;
+            for rel in &dropped {
+                self.unsent_edit.remove(&page.root.join(rel));
+            }
         }
     }
 
@@ -2728,7 +2731,11 @@ impl App {
                 changed = true;
             }
             Key::Named(NamedKey::Tab) if !cmd => {
-                editor.tab();
+                if shift {
+                    editor.outdent();
+                } else {
+                    editor.tab();
+                }
                 changed = true;
             }
             Key::Named(NamedKey::ArrowLeft) if cmd => editor.word(false, shift),
@@ -4789,6 +4796,8 @@ impl App {
                             "backspace" => e.backspace(),
                             "delete" => e.delete(),
                             "tab" => e.tab(),
+                            "outdent" => e.outdent(),
+                            "select-all" => e.select_all(),
                             "left" => e.left(false),
                             "right" => e.right(false),
                             "up" => e.vertical_in(-1, false, rows),
@@ -5471,8 +5480,9 @@ impl App {
         busy |= self.symbols_stale.is_some();
         busy |= self.poll_github();
         busy |= self.poll_copies();
-        if self.unsent_edit.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(250)) {
-            if let Some((path, _)) = self.unsent_edit.take() {
+        let due = take_due_edits(&mut self.unsent_edit, Duration::from_millis(250));
+        if !due.is_empty() {
+            for path in due {
                 let text =
                     self.locate_file(&path).and_then(|(i, rel)| self.pages[i].editors.get(&rel).map(|e| e.text()));
                 if let Some(text) = text {
@@ -5484,7 +5494,7 @@ impl App {
                 self.refresh_preview();
             }
         }
-        busy |= self.unsent_edit.is_some();
+        busy |= !self.unsent_edit.is_empty();
         if self.typed.is_some_and(|at| at.elapsed() > Duration::from_millis(700)) {
             self.typed = None;
             if self.ui.prefs.autosave {
@@ -7041,5 +7051,38 @@ mod tests {
         assert!(!typed_in_order("tx", "title"));
         assert!(!typed_in_order("titles", "title"));
         assert!(word_char('_') && word_char('ñ') && !word_char('.'));
+    }
+}
+
+fn take_due_edits(pending: &mut HashMap<PathBuf, Instant>, wait: Duration) -> Vec<PathBuf> {
+    let due: Vec<PathBuf> = pending.iter().filter(|(_, t)| t.elapsed() > wait).map(|(p, _)| p.clone()).collect();
+    for path in &due {
+        pending.remove(path);
+    }
+    due
+}
+
+#[cfg(test)]
+mod unsent_edit_tests {
+    use super::*;
+
+    #[test]
+    fn two_files_edited_close_together_are_both_sent() {
+        let mut pending = HashMap::new();
+        pending.insert(PathBuf::from("a.rs"), Instant::now());
+        pending.insert(PathBuf::from("b.rs"), Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+        let mut due = take_due_edits(&mut pending, Duration::from_millis(10));
+        due.sort();
+        assert_eq!(due, vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_file_not_yet_due_stays_pending() {
+        let mut pending = HashMap::new();
+        pending.insert(PathBuf::from("a.rs"), Instant::now());
+        assert!(take_due_edits(&mut pending, Duration::from_secs(60)).is_empty());
+        assert_eq!(pending.len(), 1);
     }
 }

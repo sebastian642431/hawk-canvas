@@ -1,0 +1,27 @@
+title: Tab on several selected lines indents each of them, Shift+Tab takes it back, and the whole step is one undo
+prefs: {"minimap": false}
+folders: edit-odd
+limit: 40
+forbid-log: cannot edit
+expect-file: edit-odd/a.txt :: (?-i)\A    first of a\n    second of a\n\z
+
+wait 3000
+edit a.txt 1 1
+key select-all
+key tab
+wait 300
+mark indented
+wait 400
+key outdent
+wait 300
+mark outdented
+wait 400
+key tab
+key undo
+wait 300
+mark undone-once
+wait 400
+key tab
+key save
+wait 600
+quit

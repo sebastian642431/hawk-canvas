@@ -631,7 +631,7 @@ impl App {
             page.want_head(&rel);
             page.preview_unsaved();
             self.symbols_stale = Some(Instant::now());
-            self.unsent_edit = Some((path, Instant::now()));
+            self.unsent_edit.insert(path, Instant::now());
             self.request_redraw();
         }
     }

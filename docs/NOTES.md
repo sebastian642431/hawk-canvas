@@ -3968,3 +3968,26 @@ Configuration carries no comments either; what they said:
   itself could escape, because portable-pty cannot spawn suspended.
 - QA: console/flood-stays-responsive.scn prints 200 MB; there is no frame-time step in the runner, so it proves the
   end arrives and the marks show the app drawn meanwhile.
+
+## Editor data-loss fixes (W1-G)
+
+- Tab with a selection over several lines indents every touched line by one step
+  (a tab in files that use tabs, else the smallest space indent of the file);
+  Shift+Tab (`Editor::outdent`) removes up to one step, also with no selection.
+  The selection keeps its direction and columns above 0 move with the text.
+  The whole step is one `Change`, so one undo. A selection inside one line still
+  replaces the text, as before.
+- Every `Change` keeps the line-end flags (CRLF or LF) of the lines it removed
+  and inserted; undo and redo put them back, so a mixed or CRLF file comes back
+  byte for byte and `dirty` is not cleared by a text that differs only in ends.
+- `Editor::edit_before` (extra edits of a completion) now also applies edits on
+  the caret line and below it; the caret and anchor move only when the edit ends
+  at or before them. An edit that would cut through the caret is refused.
+- A formatter result is dropped when the extension host's copy of the file
+  changed while it was being formatted (`doc.version` in host.js) or when the
+  app sent an edit of the file after the request (`Extensions::revisions`).
+  An edit typed in the last 250 ms and not yet sent is not covered.
+- `App::unsent_edit` is a map path -> time, so edits to several files within
+  250 ms are all sent to the extension host; saving or discarding a file removes
+  only its own entry.
+- Script keys `outdent` and `select-all` exist for QA scenarios.
