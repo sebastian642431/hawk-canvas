@@ -4427,3 +4427,7 @@ before its text arrived kept its blank geometry until something else moved.
   back once and refreshes git once per page.
 - `canvas-render/examples/update_bench.rs` measures "typing a character in place"
   (the splice) and a 20000-line file (the whole text again against the splice).
+
+## Untrusted folders still learn which npm scopes are private
+
+The W1-D hardening stopped reading a project's `.npmrc` when the folder is not trusted, so a token or registry URL written there is never used. That also dropped the `@scope:registry=` lines, and packages of a private scope were then looked up on the public registry, which leaks the internal package names. Now `NpmConfig::read` always walks the project files; for an untrusted folder it only calls `hold_scopes`, which records each scope and its registry in `held`. `source()` answers `NoToken` for a held scope that has no trusted entry, so the hint shows "private registry" and nothing is contacted. Tokens, `registry=` and every other key in an untrusted file stay ignored.

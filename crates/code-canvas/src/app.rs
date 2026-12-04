@@ -4703,7 +4703,9 @@ impl App {
                     (std::mem::take(&mut self.frames_drawn), std::mem::take(&mut self.slowest_frame));
                 static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let report = REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                log::info!("frames: {frames} since the last frames step, the slowest {slowest:.1} ms (report {report})");
+                log::info!(
+                    "frames: {frames} since the last frames step, the slowest {slowest:.1} ms (report {report})"
+                );
             }
             Step::Locate => self.apply(Action::FrameSelection),
             Step::Goto(path) => self.apply(Action::FlyToPath(path)),
