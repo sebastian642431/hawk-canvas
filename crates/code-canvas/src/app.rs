@@ -193,6 +193,7 @@ impl Spot {
 type Awaited = (PathBuf, Option<Spot>);
 
 const WHEEL_NOTCH: f32 = 110.0;
+const MIN_WINDOW: [f64; 2] = [720.0, 420.0];
 const LONG_LINE_STILL: Duration = Duration::from_millis(150);
 
 fn can_show(size: winit::dpi::PhysicalSize<u32>) -> bool {
@@ -539,6 +540,12 @@ impl App {
 
     fn viewport(&self) -> [f32; 2] {
         self.gfx.as_ref().map(|g| [g.config.width as f32, g.config.height as f32]).unwrap_or([1.0, 1.0])
+    }
+
+    fn window_shown(&self) -> bool {
+        self.gfx
+            .as_ref()
+            .is_some_and(|g| g.window.is_minimized() != Some(true) && can_show(g.window.inner_size()) && !self.occluded)
     }
 
     fn request_redraw(&self) {
@@ -4770,9 +4777,10 @@ impl App {
     }
 
     fn run_script(&mut self) -> bool {
+        let shown = self.window_shown();
         let Some(script) = self.script.as_mut() else { return false };
         let busy = self.pages.get(self.active).is_some_and(|p| p.is_loading() || p.target.is_some() || !p.framed);
-        if busy || !self.ui_events.is_empty() {
+        if shown && (busy || !self.ui_events.is_empty()) {
             self.request_redraw();
             return true;
         }
@@ -5149,7 +5157,10 @@ impl App {
             }
             Step::Resize(w, h) => {
                 if let Some(g) = &self.gfx {
-                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                    let least =
+                        LogicalSize::new(MIN_WINDOW[0], MIN_WINDOW[1]).to_physical::<u32>(g.window.scale_factor());
+                    let size = winit::dpi::PhysicalSize::new(w.max(least.width), h.max(least.height));
+                    let _ = g.window.request_inner_size(size);
                 }
             }
             Step::Palette(text) => {
@@ -5673,6 +5684,9 @@ impl App {
                 self.ext.notice(ext::Level::Warn, "Console", why);
             }
             None => {}
+        }
+        if std::mem::take(&mut self.ui.console.printed) {
+            self.request_redraw();
         }
         self.console_cards();
         self.startup_asks();
@@ -6826,7 +6840,7 @@ impl ApplicationHandler for App {
             .with_inner_size(LogicalSize::new(size[0] as f64, size[1] as f64))
             .with_position(winit::dpi::PhysicalPosition::new(place.position[0], place.position[1]))
             .with_maximized(self.start_maximized)
-            .with_min_inner_size(LogicalSize::new(720.0, 420.0))
+            .with_min_inner_size(LogicalSize::new(MIN_WINDOW[0], MIN_WINDOW[1]))
             .with_decorations(false)
             .with_active(!quiet_window())
             .with_window_icon(crate::icon::window_icon());
@@ -7196,14 +7210,14 @@ impl ApplicationHandler for App {
         let working = self.poll_background();
         let scripting = self.run_script();
         let loading = self.pages.iter().any(|p| p.is_loading());
-        let progressing = loading || working || scripting;
+        let progressing = loading || working;
         let tick_every = Duration::from_millis(100);
-        let shown = self.gfx.as_ref().is_some_and(|g| {
-            g.window.is_minimized() != Some(true) && can_show(g.window.inner_size()) && !self.occluded
-        });
+        let shown = self.window_shown();
         let tick = (progressing && shown).then(|| self.last_tick + tick_every);
+        let step_due =
+            self.script.as_ref().filter(|_| scripting).map(|s| s.not_before.max(now + Duration::from_millis(16)));
         let notice = self.ext.next_notice_change();
-        let wake = [self.next_repaint, tick, notice, self.hot.wake].into_iter().flatten().min();
+        let wake = [self.next_repaint, tick, notice, self.hot.wake, step_due].into_iter().flatten().min();
         let look_again = self.own_build.is_some().then(|| self.build_checked + Duration::from_secs(5));
         let churn_again = self.churn.is_busy().then(|| now + Duration::from_secs(5));
         let marker_ends = self.ui.markers.next_expiry();
@@ -7218,7 +7232,7 @@ impl ApplicationHandler for App {
                     .wrapping_add(progress.loaded.load(std::sync::atomic::Ordering::Relaxed) as u64),
                 _ => acc,
             });
-            if seen != self.progress_seen || working || scripting {
+            if seen != self.progress_seen || working {
                 self.progress_seen = seen;
                 self.request_redraw();
             }

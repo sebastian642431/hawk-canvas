@@ -140,9 +140,9 @@ function Fill([string]$step) {
     }
     return $step
 }
-$hostScript = (@($steps.host) | ForEach-Object { Fill $_ }) -join '; '
-$guestScript = (@($steps.guest) | ForEach-Object { Fill $_ }) -join '; '
-$againScript = (@($steps.again) | ForEach-Object { Fill $_ }) -join '; '
+$hostScript = ((@($steps.host) | ForEach-Object { Fill $_ }) -join "`n") + "`n"
+$guestScript = ((@($steps.guest) | ForEach-Object { Fill $_ }) -join "`n") + "`n"
+$againScript = ((@($steps.again) | ForEach-Object { Fill $_ }) -join "`n") + "`n"
 
 function Read-Log($dir) {
     # Builds from before the name Hawk Canvas write code-canvas.log.
