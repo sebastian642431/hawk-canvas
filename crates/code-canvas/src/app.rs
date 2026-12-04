@@ -104,6 +104,7 @@ const CHECKERS: [(&[&str], &str, &str, &str); 2] = [
         "VS Code's TypeScript extension",
     ),
 ];
+static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const INSTALL_IT: &str = "Install it";
 const NEVER: &str = "Do not ask again";
 
@@ -313,6 +314,8 @@ pub struct App {
     agent_followed: Option<(u64, Option<u32>)>,
     claude_checked: Option<Instant>,
     claude_offer_due: Option<Instant>,
+    crash_file: Option<PathBuf>,
+    defaults_due: bool,
     last_move_by_itself: bool,
     trust: crate::trust::Trust,
     trust_asked: HashSet<PathBuf>,
@@ -339,24 +342,13 @@ impl App {
         }
         crate::page::forget_old_scans();
         let mut chosen = crate::themes::load();
-        let mut ext = Extensions::new(session::data_dir(), waker);
+        let ext = Extensions::new(session::data_dir(), waker);
         chosen.outside = outside_theme(&ext, &chosen.theme);
         canvas_render::theme::set(chosen.resolve());
         let unattended = (std::env::var_os("CODE_CANVAS_SCRIPT").is_some()
             || std::env::var_os("CODE_CANVAS_BENCH").is_some())
             && std::env::var_os("CODE_CANVAS_OFFER_DEFAULTS").is_none();
-        let defaults = if unattended { Vec::new() } else { ext.defaults_wanted() };
         let mut ui = UiState::default();
-        if !defaults.is_empty() {
-            let ask = ui::Ask::new(
-                ui::Asked::Defaults,
-                "Install the extensions Hawk Canvas comes with?",
-                "They come from Open VSX, at the version and with the checksum this version of Hawk Canvas names. Each runs code with your permissions. They can also be installed later from the Extensions panel.".to_string(),
-            )
-            .choice("Install them", ui::ChoiceLook::Main, ui::Answer::Yes)
-            .choice("Not now", ui::ChoiceLook::Plain, ui::Answer::Other);
-            ui.ask = Some(ui::Ask { items: defaults.iter().map(|p| p.line()).collect(), danger: false, ..ask });
-        }
         ui.theme = chosen;
         ui.prefs = crate::prefs::load();
         canvas_core::layout::set_line_numbers(ui.prefs.line_numbers);
@@ -490,6 +482,8 @@ impl App {
             agent_followed: None,
             claude_checked: None,
             claude_offer_due: Some(Instant::now() + Duration::from_secs(6)),
+            crash_file: crate::crash::last_unexpected(&session::data_dir()),
+            defaults_due: !unattended,
             last_move_by_itself: false,
         };
         app.share_setup();
@@ -2593,6 +2587,7 @@ impl App {
             (ui::Asked::Sync, ui::Answer::Yes) => self.sync_answered(true),
             (ui::Asked::Sync, ui::Answer::Other) => self.sync_answered(false),
             (ui::Asked::SyncInstall, answer) => self.sync_install_answered(answer),
+            (ui::Asked::Crashed { file }, ui::Answer::Yes) => self.reveal_file(&file),
             (ui::Asked::Defaults, ui::Answer::Yes) => self.ext.install_defaults(),
             (ui::Asked::Defaults, ui::Answer::Other) => self.ext.decline_defaults(),
             (ui::Asked::SyncCommand, answer) => self.sync_command_answered(answer),
@@ -5395,6 +5390,37 @@ impl App {
         true
     }
 
+    fn startup_asks(&mut self) {
+        if self.ui.ask.is_some() || !FIRST_FRAME.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(file) = self.crash_file.take() {
+            let ask = ui::Ask::new(
+                ui::Asked::Crashed { file },
+                "Hawk Canvas closed unexpectedly last time.",
+                "What went wrong was written to a file. Opening it shows it as a card on the canvas.".to_string(),
+            )
+            .choice("Open the file", ui::ChoiceLook::Main, ui::Answer::Yes)
+            .choice("Dismiss", ui::ChoiceLook::Plain, ui::Answer::Other);
+            self.ui.ask = Some(ui::Ask { danger: false, ..ask });
+            self.request_redraw();
+        } else if std::mem::take(&mut self.defaults_due) {
+            let defaults = self.ext.defaults_wanted();
+            if defaults.is_empty() {
+                return;
+            }
+            let ask = ui::Ask::new(
+                ui::Asked::Defaults,
+                "Install the extensions Hawk Canvas comes with?",
+                "They come from Open VSX, at the version and with the checksum this version of Hawk Canvas names. Each runs code with your permissions. They can also be installed later from the Extensions panel.".to_string(),
+            )
+            .choice("Install them", ui::ChoiceLook::Main, ui::Answer::Yes)
+            .choice("Not now", ui::ChoiceLook::Plain, ui::Answer::Other);
+            self.ui.ask = Some(ui::Ask { items: defaults.iter().map(|p| p.line()).collect(), danger: false, ..ask });
+            self.request_redraw();
+        }
+    }
+
     fn poll_background(&mut self) -> bool {
         let mut busy = self.zoom_rest.is_some();
         if self.long_line_waits {
@@ -5413,6 +5439,7 @@ impl App {
             None => {}
         }
         self.console_cards();
+        self.startup_asks();
         if let Some((_, at)) = self.zoom_rest.filter(|(since, _)| since.elapsed() > Duration::from_millis(180)) {
             self.zoom_rest = None;
             let vp = self.viewport();
@@ -6554,7 +6581,7 @@ impl ApplicationHandler for App {
             keep_out_of_the_way(&window);
         }
 
-        let connect = |backends: wgpu::Backends| {
+        let connect = |backends: wgpu::Backends, fallback: bool| {
             let mut descriptor =
                 wgpu::InstanceDescriptor::new_with_display_handle(Box::new(event_loop.owned_display_handle()));
             descriptor.backends = backends;
@@ -6563,6 +6590,7 @@ impl ApplicationHandler for App {
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
+                force_fallback_adapter: fallback,
                 ..Default::default()
             }))
             .ok()?;
@@ -6576,8 +6604,22 @@ impl ApplicationHandler for App {
             _ if cfg!(windows) => wgpu::Backends::DX12,
             _ => wgpu::Backends::all(),
         };
-        let (instance, surface, adapter) =
-            connect(wanted).or_else(|| connect(wgpu::Backends::all())).expect("no suitable GPU adapter");
+        let connected = connect(wanted, false)
+            .or_else(|| connect(wgpu::Backends::all(), false))
+            .or_else(|| {
+                log::warn!("no graphics adapter was found: trying the software one");
+                connect(wanted, true)
+            })
+            .or_else(|| connect(wgpu::Backends::all(), true));
+        let Some((instance, surface, adapter)) = connected else {
+            log::error!("no graphics adapter could be opened, not even the software one");
+            crate::record_crash(
+                "No usable graphics adapter (DirectX 12) was found",
+                "startup, while opening the graphics adapter",
+                "(none)",
+            );
+            std::process::exit(2);
+        };
         let info = adapter.get_info();
         log::info!("GPU: {} ({:?})", info.name, info.backend);
         let (device, queue) = pollster::block_on(
@@ -6692,6 +6734,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 let t = Instant::now();
                 self.redraw();
+                if !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::info!("first frame after {} ms", crate::started().elapsed().as_millis());
+                }
                 let ms = t.elapsed().as_secs_f32() * 1000.0;
                 if ms > 25.0 {
                     log::debug!("slow frame: {ms:.1} ms");

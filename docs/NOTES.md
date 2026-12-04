@@ -3793,6 +3793,33 @@ Platforms
 
 ---
 
+## Release profile, startup and crashes
+
+- `Cargo.toml`: `[profile.release]` is thin LTO, one codegen unit, stripped symbols and line tables only
+  (`panic = "unwind"` stays: the panic hook has to run). `[profile.dev]` keeps line tables only. A release
+  build takes longer than before; that is accepted for CI and local release builds only.
+- `wgpu` is built without default features. `dx12` is compiled in on Windows, `metal` on macOS, `vulkan` and
+  `gles` elsewhere (target sections in `crates/code-canvas/Cargo.toml`), and `egui-wgpu` is built without its
+  default features because they switch every backend back on. `CODE_CANVAS_BACKEND=vulkan` therefore finds no
+  adapter in a Windows build; the app then tries the software adapter.
+- `mimalloc` is not in the app: it is only worth keeping if scan_bench's warm total or heap improves by 5% or
+  more, and that measurement has not been made yet.
+- The release workflow publishes `hawk-canvas.exe.sha256` (`<hex>  hawk-canvas.exe`) next to the exe for the
+  updater to check. CI restores the cache on every branch and saves it only on main, and builds with `--locked`.
+- The system fonts load on a thread named `fonts`, started first thing in `main()`
+  (`canvas_render::text::preload_fonts`); `TextLayer::new` joins it and loads them itself if it never started.
+  The probe shape that measures the monospace advance runs inside that thread. The extensions offer and the
+  "closed unexpectedly" question wait for the first frame (`App::startup_asks`); `update::clean_up` runs on a
+  thread. `Extensions::new` and the other small reads of `App::new` still run before the window: moving them
+  needs the theme and the restored pages first, so it is left for later.
+- The log: the old `hawk-canvas.log` becomes `hawk-canvas.prev.log` at start, and the live log stops at 10 MB
+  with a final line saying so. The first frame is logged as `first frame after <ms> ms`.
+- Crashes: the panic hook shows no OS dialog. It writes `crash-<unix time>.txt` (message, location, backtrace,
+  version) to the data folder and the same text to the log. A clean exit writes `clean-exit` with the time;
+  at the next start a crash file newer than it asks "Hawk Canvas closed unexpectedly last time." with a button
+  that opens the file as a card. If no graphics adapter opens (the software one included), a crash file says
+  "No usable graphics adapter (DirectX 12) was found" and the process exits with code 2.
+
 ## Repository files
 
 Configuration carries no comments either; what they said:

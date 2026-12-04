@@ -141,22 +141,46 @@ fn label_key(text: &str, size: f32, color: u32, bold: bool) -> u64 {
     h.finish()
 }
 
+struct Fonts {
+    system: FontSystem,
+    code_font_size: f32,
+}
+
+static FONTS: std::sync::Mutex<Option<std::thread::JoinHandle<Fonts>>> = std::sync::Mutex::new(None);
+
+fn load_fonts() -> Fonts {
+    let mut font_system = FontSystem::new();
+    #[cfg(target_os = "windows")]
+    font_system.db_mut().set_monospace_family("Consolas");
+    #[cfg(target_os = "macos")]
+    font_system.db_mut().set_monospace_family("Menlo");
+
+    let probe = "MMMMMMMMMMMMMMMMMMMM";
+    let mut b = Buffer::new(&mut font_system, Metrics::new(10.0, 12.0));
+    b.set_text(probe, &Attrs::new().family(Family::Monospace), Shaping::Basic, None);
+    b.shape_until_scroll(&mut font_system, false);
+    let width = b.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+    let advance = if width > 0.0 { width / probe.len() as f32 } else { 6.0 };
+    let code_font_size = 10.0 * CHAR_W / advance;
+    log::info!("monospace advance {advance:.3} at 10px -> code font size {code_font_size:.2}");
+    Fonts { system: font_system, code_font_size }
+}
+
+pub fn preload_fonts() {
+    let mut slot = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = std::thread::Builder::new().name("fonts".into()).spawn(load_fonts).ok();
+    }
+}
+
+fn take_fonts() -> Fonts {
+    let started = FONTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    started.and_then(|handle| handle.join().ok()).unwrap_or_else(load_fonts)
+}
+
 impl TextLayer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let mut font_system = FontSystem::new();
-        #[cfg(target_os = "windows")]
-        font_system.db_mut().set_monospace_family("Consolas");
-        #[cfg(target_os = "macos")]
-        font_system.db_mut().set_monospace_family("Menlo");
-
-        let probe = "MMMMMMMMMMMMMMMMMMMM";
-        let mut b = Buffer::new(&mut font_system, Metrics::new(10.0, 12.0));
-        b.set_text(probe, &Attrs::new().family(Family::Monospace), Shaping::Basic, None);
-        b.shape_until_scroll(&mut font_system, false);
-        let width = b.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
-        let advance = if width > 0.0 { width / probe.len() as f32 } else { 6.0 };
-        let code_font_size = 10.0 * CHAR_W / advance;
-        log::info!("monospace advance {advance:.3} at 10px -> code font size {code_font_size:.2}");
+        let Fonts { system: font_system, code_font_size } = take_fonts();
 
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);

@@ -44,6 +44,13 @@ vt100.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wry.workspace = true
+wgpu = { workspace = true, features = ["dx12"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan", "gles"] }
 
 [build-dependencies]
 winresource = "0.1"
