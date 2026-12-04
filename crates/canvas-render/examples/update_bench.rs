@@ -14,7 +14,7 @@ fn full_scan(root: &Path, cache: &Path) -> (f64, Repo) {
     let t = Instant::now();
     let opts = ScanOptions { cache: Some(cache.to_path_buf()), ..Default::default() };
     let mut repo = scan::scan(root, &opts, None);
-    let (found, per_file) = deps::analyze_keeping(&repo);
+    let (found, per_file) = deps::analyze_keeping(&mut repo);
     let _ = store::keep(&mut repo, &per_file, &opts);
     let layout = Layout::build_filtered(&repo, &LayoutFilter::default());
     let scene = SceneData::build(&repo, &layout);

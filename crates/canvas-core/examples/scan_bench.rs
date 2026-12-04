@@ -13,10 +13,13 @@ fn main() {
         let mut repo = scan::scan(&root, &opts, None);
         let scan_ms = t.elapsed().as_millis();
         let t = Instant::now();
-        let (found, per_file) = deps::analyze_keeping(&repo);
+        let (found, per_file) = deps::analyze_keeping(&mut repo);
         let deps_ms = t.elapsed().as_millis();
         let t = Instant::now();
-        let kept = store::keep(&mut repo, &per_file, &opts);
+        let pending = store::prepare(&mut repo, &opts);
+        let prepare_ms = t.elapsed().as_millis();
+        let t = Instant::now();
+        let kept = pending.map(|pending| scan::in_open_pool(|| pending.write(&per_file)));
         let keep_ms = t.elapsed().as_millis();
         let t = Instant::now();
         let layout = Layout::build(&repo);
@@ -47,7 +50,7 @@ fn main() {
         if let Some(file) = &opts.cache {
             let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
             println!(
-                "       what the scan found: {:.1} MB on disk, kept in {keep_ms} ms ({kept:?})",
+                "       what the scan found: {:.1} MB on disk, prepared in {prepare_ms} ms before the first frame, written in {keep_ms} ms after it ({kept:?})",
                 size as f64 / 1e6
             );
         }

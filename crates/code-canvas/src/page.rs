@@ -1692,14 +1692,13 @@ impl Page {
         std::thread::Builder::new()
             .name(format!("scan {}", self.title))
             .spawn(move || {
+                let (loaded, pending) = scan::in_open_pool(move || {
                 let t = Instant::now();
                 let cache = scan_cache(&root).filter(|_| !only);
                 let options = ScanOptions { cache, reuse, only, extra, ..scan_options() };
                 let mut repo = scan::scan(&root, &options, Some(p));
-                let (deps, per_file) = canvas_core::deps::analyze_keeping(&repo);
-                if let Err(why) = canvas_core::store::keep(&mut repo, &per_file, &options) {
-                    log::warn!("what the scan found was not kept: {why}");
-                }
+                let (deps, per_file) = canvas_core::deps::analyze_keeping(&mut repo);
+                let pending = canvas_core::store::prepare(&mut repo, &options).map(|pending| (pending, per_file));
                 let freed = repo.trim_text(text_budget());
                 if freed > 0 {
                     log::info!("'{}': {} MB of text let go, read again when it is looked at", repo.name, freed >> 20);
@@ -1730,7 +1729,14 @@ impl Page {
                     repo.timings.index_ms,
                     total_ms
                 );
-                let _ = tx.send(Loaded { repo, deps, layout, order: filter.order, scene, total_ms });
+                (Loaded { repo, deps, layout, order: filter.order, scene, total_ms }, pending)
+                });
+                let _ = tx.send(loaded);
+                if let Some((pending, per_file)) = pending {
+                    if let Err(why) = scan::in_open_pool(|| pending.write(&per_file)) {
+                        log::warn!("what the scan found was not kept: {why}");
+                    }
+                }
             })
             .expect("spawn scan thread");
         self.state = PageState::Loading { progress, rx, started: Instant::now() };

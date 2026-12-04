@@ -511,8 +511,14 @@ Text on demand
   made from the text it still has: `idents` (every identifier, for `may_contain`)
   and `threes` (every three bytes in a row, lower case, for `may_hold`). They can
   only say "not here". While a file has no filters both answer "maybe", which is
-  right: its text is in memory. Making them at the scan would cost every folder a
-  tenth of its load time for something only huge ones use.
+  right: its text is in memory. They are made only when text is let go; the
+  store makes its own copy in the background (see store.rs), so a cold open with
+  a cache costs the same before the first frame as one without.
+- The filters are made big and then folded (`fold`: the top half ORed into the
+  bottom half, which keeps every bit because a bit is `hash & (bits - 1)`) until
+  folding once more would fill more than `IDENT_FILL` (25%) or `THREE_FILL` (35%)
+  of the bits, and always until each is at most 1/16 of the text. A small file's
+  filters are a few words, not an eighth of its size.
 - `LOADED_BYTES` counts the text held by every folder; the app compares it with
   the budget (`page::text_budget`: 768 MB, or `CODE_CANVAS_TEXT_MB`) every two
   seconds, and a scan trims before it hands the folder over.
@@ -531,7 +537,18 @@ Text on demand
 The phases are in "Loading a folder" in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - `scan` leaves **two cores free**: a scan of a huge folder must not starve the
-  window that shows its progress, or anything else on the machine.
+  window that shows its progress, or anything else on the machine. Every rayon job
+  of opening a folder (the scan, the imports, the layout, the store's preparation)
+  runs in the one pool of `in_open_pool` (cores minus two, threads "open N"); a
+  `par_iter` outside it would use every core.
+- A file is read with `read_bounded`: at most one byte more than the limit, so a
+  file that grew after the walk measured it is still found too large without being
+  read whole. Text is made from the bytes in place (`into_text`), and
+  `normalise_owned` keeps the buffer when there is no `\r` and no tab (the usual
+  case: one pass to find the lines); otherwise `spread` copies it once, run by run.
+- The load is one parallel pass that yields each file and what the store had for
+  it (`store::Found`), unzipped into two vectors; kept imports are moved, never
+  cloned.
 - `Found` carries the file size only when the directory listing gives it for free.
   It does on Windows; asking again costs one system call per file, which adds up
   to seconds. Elsewhere no extra call is made either. `read_sized` then reads the
@@ -584,17 +601,36 @@ without reading the files that did not change.
   between two builds of the same version**, or an old record will be believed.
 - A file under `WHOLE` (512 MB) is read in one go, which is three times faster
   than fetching its records one by one; a bigger one never is.
-- Layout of the file: the header, one record per file, then a table (path, stamp,
-  where its record is) and, last, where the table starts. Records are written as
-  they are made, `BATCH` files at a time, and read one by one with positional
-  reads from any thread: neither side ever holds the whole file, which for a huge
-  folder is gigabytes.
-- The imports of a file are kept with it, already resolved to file numbers. They
-  are reused only when the set of files is exactly the same (`same_files`, a hash
-  of every path): with a file more or less, what a path resolves to may differ,
-  and every file's imports are worked out again, which reads every file.
-- `keep` writes after a scan in which anything was read, and otherwise only
-  touches the file, so `page::forget_old_scans` knows it is in use.
+- Layout of the file: the header, one record per file (its file part, then its
+  imports part), then a table and, last, where the table starts. The table is every
+  path in one string (sorted by bytes) and, per file, where its path ends, its
+  stamp, where its record is and the length of both parts (`ENTRY`, 36 bytes; a
+  file part of length 0 is a file with no record, such as an unreadable one).
+  `Kept::find` is a binary search over `&str`; nothing is allocated per entry.
+- Counts read from a record are checked against the bytes left (`In::count`)
+  before anything is reserved, so every vector is made at its exact size.
+- The imports of a file are kept with it as numbers in the table (its rank by
+  path), with the lookups that resolving them made (`FileDeps::asked`: a hash of
+  each path asked of `Index::find` and each Java name asked of the Java table).
+  `settle` maps them to the new file numbers; a file added or removed only drops
+  the imports of the files that asked for one of its keys (`deps::path_keys`), and
+  only those are worked out again. A link to a file that is gone drops them too.
+- Writing is in two steps so nothing of it holds up the first frame for long:
+  `prepare` (on the scan thread, before the folder is handed over) sorts the files
+  and encodes only the records that changed; `Pending::write` (after `Loaded` is
+  sent, inside the open pool) copies the unchanged records byte for byte from the
+  old file, adds the imports, writes to `<name>.unfinished-<pid>` and renames it over the old one.
+  If the old file changed in between (its size or time), nothing is written. When
+  every file came from the store and none was added or removed, it only touches
+  the file, so `page::forget_old_scans` knows it is in use.
+- A new record's two filters are the last thing in it. `prepare` leaves them out
+  when the file's text is held and it has none yet; `write` makes them in batches
+  of `BATCH` files in parallel by reading each file again (`scan::filters_on_disk`,
+  bounded like the load). If the file now has another line count or is too large,
+  it gets empty filters, which answer "maybe", so search reads the text instead.
+  This keeps `filters` (about a second of CPU on 900 MB) off the first frame.
+- The records a cold open encodes are held until they are written: for a folder
+  of hundreds of megabytes of text that is under the size of the store file.
 - A record that does not decode is a file that is read. Nothing here can make the
   scan fail.
 
