@@ -4087,3 +4087,10 @@ Verifier: run workspace fmt/clippy/tests, canvas/search/edit QA (especially spli
 and compare update_bench plus whole-repository zoom-out frame costs before/after.
 Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
 culling only after coordinating the extra caller/culling regions with the owner.
+
+## Test helpers spawn console programs without a window
+Every console program a test starts (git in the git.rs test repos, cmd mklink in the
+extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
+run from an agent or an IDE, so a child without the flag gets a brand-new console, which
+Windows hands to Windows Terminal: each spawn opened an empty terminal window on the
+user's screen. Production spawns of console programs already set the flag.
