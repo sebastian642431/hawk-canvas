@@ -31,11 +31,11 @@ fn rebuild(repo: &Repo) -> (f64, f64) {
     (layout_ms, ms(t))
 }
 
-fn same(repo: &Repo, layout: &Layout, found: &Deps, check: bool) -> &'static str {
+fn same(repo: &Repo, layout: &Layout, filter: &LayoutFilter, found: &Deps, check: bool) -> &'static str {
     if !check {
         return "";
     }
-    let whole = Layout::build_filtered(repo, &LayoutFilter::default());
+    let whole = Layout::build_filtered(repo, filter);
     let wrong = layout.differences(&whole);
     assert!(wrong.is_empty(), "the layout differs: {:?}", &wrong[..wrong.len().min(5)]);
     assert!(repo.symbols.tidied() == SymbolIndex::build(&repo.files), "the symbol index differs");
@@ -94,7 +94,7 @@ fn main() {
     println!(
         "typing a line: text {replace_ms:.2} ms + layout {laid_ms:.3} ms ({placed} of {} boxes placed again), then symbols and imports {index_ms:.3} ms{}",
         layout.nodes.len(),
-        same(&repo, &layout, &found, check)
+        same(&repo, &layout, &filter, &found, check)
     );
 
     let t = Instant::now();
@@ -109,8 +109,77 @@ fn main() {
     let placed: u32 = moved.iter().map(|r| r.end - r.start).sum();
     println!(
         "a file read again (save or another program): read and index {reload_ms:.2} ms + imports {deps_ms:.3} ms + layout {laid_ms:.3} ms ({placed} boxes){}",
-        same(&repo, &layout, &found, check)
+        same(&repo, &layout, &filter, &found, check)
     );
+
+    let folder =
+        layout.nodes[layout.file_node[pick] as usize].parent.map(|p| layout.nodes[p as usize].rel_path.clone());
+    let folded = LayoutFilter { collapsed: folder.iter().cloned().collect(), ..filter.clone() };
+    let t = Instant::now();
+    let from = layout.refilter(&repo, &folded, None).expect("its folders laid out again");
+    let laid_ms = ms(t);
+    let kept = from.iter().filter(|&&was| was != u32::MAX).count();
+    println!(
+        "collapse one folder ({}): layout {laid_ms:.3} ms ({kept} of {} boxes kept){}",
+        folder.as_deref().unwrap_or(""),
+        layout.nodes.len(),
+        same(&repo, &layout, &folded, &found, check)
+    );
+
+    let t = Instant::now();
+    repo.replace_source(pick, &typed, &opts);
+    let replace_ms = ms(t);
+    repo.reindex_symbols();
+    found.update_files(&repo, &one);
+    let t = Instant::now();
+    layout.resize_file(&repo, &folded, pick).expect("only the folder's sum");
+    let laid_ms = ms(t);
+    println!(
+        "a save inside it: text {replace_ms:.2} ms + layout {laid_ms:.3} ms{}",
+        same(&repo, &layout, &folded, &found, check)
+    );
+
+    let t = Instant::now();
+    layout.refilter(&repo, &filter, None).expect("its folders laid out again");
+    let laid_ms = ms(t);
+    println!("expand it again: layout {laid_ms:.3} ms{}", same(&repo, &layout, &filter, &found, check));
+
+    let step = (repo.files.len() / 200).max(1);
+    let shown: std::collections::HashSet<u32> =
+        (0..repo.files.len() as u32).step_by(step).chain([pick as u32]).collect();
+    let narrowed = LayoutFilter { only_files: Some(shown.clone()), ..filter.clone() };
+    let t = Instant::now();
+    layout = Layout::build_filtered(&repo, &narrowed);
+    let built_ms = ms(t);
+    let mut other = shown.clone();
+    for f in (1..repo.files.len() as u32).step_by(step).take(5) {
+        other.insert(f);
+    }
+    for f in shown.iter().copied().filter(|&f| f != pick as u32).take(5).collect::<Vec<_>>() {
+        other.remove(&f);
+    }
+    let changed = LayoutFilter { only_files: Some(other), ..filter.clone() };
+    let t = Instant::now();
+    layout.refilter(&repo, &changed, None).expect("the folders of the files that came or went laid out again");
+    let laid_ms = ms(t);
+    println!(
+        "filter change ({} files shown, 10 swapped): layout {laid_ms:.3} ms (laid out whole: {built_ms:.1} ms){}",
+        shown.len(),
+        same(&repo, &layout, &changed, &found, check)
+    );
+
+    let t = Instant::now();
+    repo.reload_file(pick, &opts);
+    let reload_ms = ms(t);
+    found.update_files(&repo, &one);
+    let t = Instant::now();
+    layout.resize_file(&repo, &changed, pick).expect("in place with the filter on");
+    let laid_ms = ms(t);
+    println!(
+        "save with filter active: read and index {reload_ms:.2} ms + layout {laid_ms:.3} ms{}",
+        same(&repo, &layout, &changed, &found, check)
+    );
+    layout = Layout::build_filtered(&repo, &filter);
 
     if !write {
         return;
@@ -129,7 +198,7 @@ fn main() {
     let laid_ms = ms(t);
     println!(
         "a file created: read and index {add_ms:.2} ms + imports of {resolved} files {deps_ms:.2} ms + layout {laid_ms:.2} ms{}",
-        same(&repo, &layout, &found, check)
+        same(&repo, &layout, &filter, &found, check)
     );
 
     std::fs::remove_file(repo.root.join(&fresh)).unwrap();
@@ -145,7 +214,7 @@ fn main() {
     let laid_ms = ms(t);
     println!(
         "a file deleted: taken out {remove_ms:.2} ms + imports of {resolved} files {deps_ms:.2} ms + layout {laid_ms:.2} ms{}",
-        same(&repo, &layout, &found, check)
+        same(&repo, &layout, &filter, &found, check)
     );
 
     std::fs::write(repo.root.join(&fresh), "export function made(): number {\n    return 1;\n}\n").unwrap();

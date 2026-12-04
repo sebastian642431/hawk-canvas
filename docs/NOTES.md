@@ -4087,3 +4087,46 @@ Verifier: run workspace fmt/clippy/tests, canvas/search/edit QA (especially spli
 and compare update_bench plus whole-repository zoom-out frame costs before/after.
 Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
 culling only after coordinating the extra caller/culling regions with the owner.
+
+
+## W2-C: layout without full rebuilds
+
+- The scan's folder tree finds a child folder by checking the last one first (files mostly come
+  in path order), then a map from folder path to its place. Before, each part of each path
+  searched all its siblings.
+- `Skyline::raise` splices the new segment in place. It binary-searches the covered
+  segments and merges only with its two neighbours. Before, it built and sorted a new Vec
+  on every placement. A test compares it against the old sorted rebuild on random input.
+- Folders with more than `BAND_MIN` (256) children have a `Band`: their children sorted
+  by their offset's top, plus each child's bottom and a running maximum of the bottoms.
+  `visit_visible` and `hit` binary-search the band for the rows a view or point can
+  touch. The offsets are relative to the parent, so moving a folder does not stale its
+  band. `finish` builds every band, and `resize_file` rebuilds the band of each folder
+  it packs again. `visit_visible` keeps the walk's order and calls `f` exactly as before.
+- `Layout::refilter(repo, filter, dirty)` handles collapse, expand, hide and show, and a
+  change of `only_files` from one set to another, without laying out everything. It
+  compares the filter with the one the layout was made with (`laid`). The folders on the
+  way to each change are laid out again. A folder that folded, unfolded, hid or showed
+  is laid out whole (`fresh`). Everything else is kept through `Relay`, as for
+  `insert_file`.
+  - It returns `None` for a change of order outside those folders, or for `only_files`
+    turning on or off; the caller then lays out everything.
+  - `dirty` names a saved file. Its card is laid out again even where the rest is kept.
+- `Page::refilter` (from `App::relayout` and the hide action in the churn watch) uses
+  `Layout::refilter`, then `SceneGpu::moved`. `moved` is the second half of `relaid`
+  (frames, blocks moved by `from`, origins), without a new slot. `Page::relayout` stays
+  the full rebuild for wrap and line-number changes, sync_diff and arranging.
+- `resize_file` works with a filter on. It refuses only when the filter differs from the
+  layout's own (`shows_as_laid`). When it refuses inside a card update,
+  `card_changed` tries `refilter` with the file as `dirty` before a whole layout.
+- Saving inside a folded folder adds the file's line difference to the folder's sum,
+  using `inner_lines` (the line count each file had when the layout last saw it). It no
+  longer walks all the folder's files.
+- Wrapping is kept in a map from `SourceFile::serial()` to a weak `Arc<Wrap>`. The width is
+  the constant `MAX_COLS`, and every reload or edit makes a new serial, so the serial
+  stands for file, width and revision. Dead entries are swept whenever the map's size
+  reaches a power of two (from 64 up).
+- update_bench measures four new cases, each compared with a whole layout under
+  `--check`: collapse one folder, a save inside it, expand it again, and a filter change
+  and save with a filter active.
+- On the cargo registry (53k files, 62k boxes) collapse takes about 17 ms and expand about 17 ms, against a whole layout of 71 ms plus a new scene of 82 ms. The 5 ms target is not met. Relay still walks every kept node once (Flat::keep, the old-to-new map, finish and the bands). A filter change takes 0.8 ms (whole layout 21 ms), and a save with a filter active takes 0.24 ms.

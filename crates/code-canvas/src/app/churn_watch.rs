@@ -106,7 +106,7 @@ impl App {
                 if let Some(i) = self.pages.iter().position(|page| page.root == folder) {
                     self.pages[i].filter.hidden.insert(rel.to_string());
                     if let Some(g) = &self.gfx {
-                        self.pages[i].relayout(&g.renderer, &g.device, &self.ui.filters);
+                        self.pages[i].refilter(&g.gpu(), &self.ui.filters);
                     }
                 }
             }
