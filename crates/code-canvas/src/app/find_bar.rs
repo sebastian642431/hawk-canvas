@@ -5,7 +5,7 @@ use canvas_core::Site;
 
 use super::App;
 use crate::ext;
-use crate::find::Matcher;
+use crate::find::{Cache, Matcher, Options};
 use crate::page::{FoundNames, Page, SearchResults};
 use crate::ui::{self, Action, FindIn, FindOp, Panel};
 
@@ -22,6 +22,7 @@ impl App {
             }
             FindOp::Next | FindOp::Previous => {
                 if let Some(find) = self.ui.find.as_mut() {
+                    find.reuse = true;
                     self.ui.find_kept.remember(&find.query);
                     find.history_at = None;
                     match (find.count, find.landed) {
@@ -33,6 +34,9 @@ impl App {
                     find.landed = true;
                 }
                 self.find_refresh(true);
+                if let Some(find) = self.ui.find.as_mut() {
+                    find.reuse = false;
+                }
             }
             FindOp::Replace | FindOp::ReplaceAll => self.find_replace(op == FindOp::ReplaceAll),
             FindOp::Close => {
@@ -187,24 +191,31 @@ impl App {
         self.request_redraw();
     }
 
-    fn found_in(page: &Page, file: &str, matcher: &Matcher, most: usize) -> Vec<Site> {
-        let mut hits: Vec<Site> = Vec::new();
-        let Some(r) = page.ready() else { return hits };
-        let Some(index) = r.repo.file_index(file) else { return hits };
+    #[allow(clippy::too_many_arguments)]
+    fn found_in(
+        page: &Page,
+        cache: &mut Cache,
+        file: &str,
+        matcher: &Matcher,
+        query: &str,
+        options: Options,
+        reuse: bool,
+        most: usize,
+    ) -> Vec<Site> {
+        let Some(r) = page.ready() else { return Vec::new() };
+        let Some(index) = r.repo.file_index(file) else { return Vec::new() };
         let f = &r.repo.files[index];
-        for line in 0..f.line_count() {
-            matcher.each(f.line(line), |col, len| {
-                if col + len > u16::MAX as usize {
-                    return true;
+        let typed = page.editor().filter(|editor| editor.rel_path == file);
+        let rev = typed.map_or(page.id as u64 | 1 << 63, |editor| editor.rev);
+        if !(reuse && cache.holds(index as u32, query, options, rev)) {
+            match typed {
+                Some(editor) => {
+                    cache.refresh(index as u32, query, options, rev, matcher, editor.line_count(), |i| editor.line(i))
                 }
-                hits.push(Site { file: index as u32, line: line as u32, col: col as u16, len: len as u16 });
-                hits.len() < most
-            });
-            if hits.len() >= most {
-                break;
+                None => cache.refresh(index as u32, query, options, rev, matcher, f.line_count(), |i| f.line(i)),
             }
         }
-        hits
+        cache.hits().iter().take(most).copied().collect()
     }
 
     fn find_again(&mut self, travel: bool, most: usize) {
@@ -214,8 +225,13 @@ impl App {
         let matcher = if find.query.is_empty() { Ok(None) } else { Matcher::new(&find.query, options).map(Some) };
         find.error = matcher.as_ref().err().cloned();
         let hits = match &matcher {
-            Ok(Some(matcher)) => Self::found_in(page, &find.file, matcher, most),
-            _ => Vec::new(),
+            Ok(Some(matcher)) => {
+                Self::found_in(page, &mut find.cache, &find.file, matcher, &find.query, options, find.reuse, most)
+            }
+            _ => {
+                find.cache.forget();
+                Vec::new()
+            }
         };
         find.count = hits.len();
         find.at = find.at.min(hits.len().saturating_sub(1));
@@ -259,21 +275,21 @@ impl App {
         let Some(page) = self.pages.get_mut(self.active) else { return };
         let hits: Vec<Site> = page.search.as_ref().map(|found| found.hits.clone()).unwrap_or_default();
         let chosen: Vec<Site> = if all { hits } else { hits.get(at).copied().into_iter().collect() };
+        let place = |editor: &crate::editor::Editor, hit: &Site| {
+            let (line, col) = (hit.line as usize, hit.col as usize);
+            (editor.pos_at_display(line, col), editor.pos_at_display(line, col + hit.len as usize))
+        };
         let texts: Vec<String> = chosen
             .iter()
-            .map(|hit| match (&matcher, page.ready()) {
-                (Some(matcher), Some(r)) => {
-                    let line = r.repo.files[hit.file as usize].line(hit.line as usize);
-                    matcher.replacement(line, hit.col as usize, hit.len as usize, &with, preserve)
+            .map(|hit| match (&matcher, page.editor()) {
+                (Some(matcher), Some(editor)) => {
+                    let (from, to) = place(editor, hit);
+                    matcher.replacement(editor.line(hit.line as usize), from.col, to.col - from.col, &with, preserve)
                 }
                 _ => with.clone(),
             })
             .collect();
         let Some(editor) = page.editor_mut().filter(|_| !chosen.is_empty()) else { return };
-        let place = |editor: &crate::editor::Editor, hit: &Site| {
-            let (line, col) = (hit.line as usize, hit.col as usize);
-            (editor.pos_at_display(line, col), editor.pos_at_display(line, col + hit.len as usize))
-        };
         let mut after = None;
         if all && matcher.is_none() {
             let places: Vec<_> = chosen.iter().map(|hit| place(editor, hit)).collect();
@@ -293,7 +309,7 @@ impl App {
             editor.move_to(from, false);
             editor.move_to(to, true);
             editor.insert(text);
-            after = Some((hit.line, editor.display_col(editor.caret) as u16));
+            after = Some((hit.line, editor.display_col(editor.caret) as u32));
         }
         self.after_edit();
         if let (Some(after), Some(find)) = (after, self.ui.find.as_mut()) {

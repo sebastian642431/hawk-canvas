@@ -1152,7 +1152,7 @@ impl App {
             match (at, file) {
                 (Some(spot), Some(file)) => {
                     let line = self.pages[*i].row_of(rel, spot.line);
-                    let (col, len) = (spot.col.min(u16::MAX as u32) as u16, spot.len.clamp(1, 400) as u16);
+                    let (col, len) = (spot.col, spot.len.clamp(1, 400));
                     let site = Site { file: file as u32, line, col, len };
                     self.frame_site(site);
                     if let Some(last) = spot.mark {
@@ -3989,17 +3989,25 @@ impl App {
         }
     }
 
+    fn open_quick(&mut self, prefix: &str) {
+        self.ui.settings.open = false;
+        self.ui.quick = Some(QuickOpen { query: prefix.into(), focus: true, ..Default::default() });
+    }
+
     fn run_command(&mut self, command: Command) {
         self.ui.card_menu = None;
         match command {
             Command::Palette => {
                 self.ui.settings.open = false;
-                self.ui.quick = Some(QuickOpen { query: ">".into(), selected: 0, focus: true })
+                self.ui.quick = Some(QuickOpen { query: ">".into(), focus: true, ..Default::default() })
             }
             Command::GoToFile => {
                 self.ui.settings.open = false;
-                self.ui.quick = Some(QuickOpen { query: String::new(), selected: 0, focus: true })
+                self.ui.quick = Some(QuickOpen { focus: true, ..Default::default() })
             }
+            Command::GoToLine => self.open_quick(":"),
+            Command::GoToSymbol => self.open_quick("@"),
+            Command::GoToWorkspaceSymbol => self.open_quick("#"),
             Command::SearchInFiles => self.search_in_files(None),
             Command::Find => self.find(ui::FindOp::Open),
             Command::Replace => self.find(ui::FindOp::OpenReplace),
@@ -4071,7 +4079,15 @@ impl App {
         let chord = Chord::new(&k.key, k.ctrl, k.shift, k.alt);
         match self.ui.keys.command(&chord).map(Command::info) {
             Some(info) if info.scope != Scope::Canvas && info.command.reachable_from_a_page() => {
-                if matches!(info.command, Command::Palette | Command::GoToFile | Command::SearchInFiles) {
+                if matches!(
+                    info.command,
+                    Command::Palette
+                        | Command::GoToFile
+                        | Command::GoToLine
+                        | Command::GoToSymbol
+                        | Command::GoToWorkspaceSymbol
+                        | Command::SearchInFiles
+                ) {
                     self.webviews.focus_app();
                 }
                 self.run_command(info.command);
@@ -5094,7 +5110,7 @@ impl App {
                 self.ui.open_folder_menu = true;
             }
             Step::Zoom(f) => self.apply(Action::ZoomBy(f)),
-            Step::Quick(text) => self.ui.quick = Some(QuickOpen { query: text, selected: 0, focus: true }),
+            Step::Quick(text) => self.ui.quick = Some(QuickOpen { query: text, focus: true, ..Default::default() }),
             Step::Updates => self.apply(Action::CheckUpdates),
             Step::Focus(what) => match what.as_str() {
                 "page" => self.webviews.focus_page(),
@@ -5114,7 +5130,7 @@ impl App {
                 }
             }
             Step::Palette(text) => {
-                self.ui.quick = Some(QuickOpen { query: format!(">{text}"), selected: 0, focus: true })
+                self.ui.quick = Some(QuickOpen { query: format!(">{text}"), focus: true, ..Default::default() })
             }
             Step::Maximize => self.apply(Action::ToggleMaximize),
             Step::Ui(what) => {

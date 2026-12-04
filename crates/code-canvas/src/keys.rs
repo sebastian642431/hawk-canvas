@@ -5,6 +5,9 @@ use std::path::PathBuf;
 pub enum Command {
     Palette,
     GoToFile,
+    GoToLine,
+    GoToSymbol,
+    GoToWorkspaceSymbol,
     SearchInFiles,
     Find,
     Replace,
@@ -82,6 +85,23 @@ const fn info(
 pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Palette, "commandPalette", "Command palette", "Find", Scope::Anywhere, &["ctrl+shift+p"]),
     info(Command::GoToFile, "goToFile", "Go to a file or folder", "Find", Scope::Anywhere, &["ctrl+p"]),
+    info(Command::GoToLine, "goToLine", "Go to a line of the file in front", "Find", Scope::Anywhere, &["ctrl+g"]),
+    info(
+        Command::GoToSymbol,
+        "goToSymbol",
+        "Go to a symbol of the file in front",
+        "Find",
+        Scope::Anywhere,
+        &["ctrl+shift+o"],
+    ),
+    info(
+        Command::GoToWorkspaceSymbol,
+        "goToWorkspaceSymbol",
+        "Go to a symbol of the folder",
+        "Find",
+        Scope::Anywhere,
+        &["ctrl+t"],
+    ),
     info(Command::SearchInFiles, "searchInFiles", "Search in files", "Find", Scope::Anywhere, &["ctrl+shift+f"]),
     info(
         Command::Find,
@@ -288,6 +308,9 @@ impl Command {
             self,
             Command::Palette
                 | Command::GoToFile
+                | Command::GoToLine
+                | Command::GoToSymbol
+                | Command::GoToWorkspaceSymbol
                 | Command::SearchInFiles
                 | Command::Find
                 | Command::Replace

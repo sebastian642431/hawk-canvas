@@ -329,7 +329,7 @@ fn body_rects(repo: &Repo, layout: &Layout, sym: SymRef) -> Vec<Rect> {
 
 fn site_rects(layout: &Layout, site: &Site) -> Vec<Rect> {
     match layout.file_node.get(site.file as usize).copied().filter(|&node| node != NONE) {
-        Some(node) => layout.nodes[node as usize].cell_rects(site.line, site.col as u32, site.len as u32),
+        Some(node) => layout.nodes[node as usize].cell_rects(site.line, site.col, site.len),
         None => Vec::new(),
     }
 }

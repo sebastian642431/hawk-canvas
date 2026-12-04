@@ -1,0 +1,24 @@
+title: Find in a file being edited that has tabs and a regex that matches the empty string highlights the right columns and does not hang
+folders: edit-odd
+limit: 40
+forbid-log: WARN.*script
+forbid-log: script: ignoring
+forbid-log: panicked
+
+wait 3000
+goto words.txt
+wait 800
+tool edit
+edit words.txt 1 1
+find-option regex on
+find ^
+wait 400
+mark empty-matches
+wait 450
+find foo
+wait 400
+mark plain-matches
+wait 450
+find close
+wait 400
+quit

@@ -1792,12 +1792,9 @@ impl Page {
         if row as usize >= f.line_count() {
             return None;
         }
-        let clip = |n: u32| n.min(u16::MAX as u32) as u16;
         Some(match seen {
-            true => Site { file: file as u32, line: row, col: clip(hit.col), len: clip(hit.len.max(1)) },
-            false => {
-                Site { file: file as u32, line: row, col: 0, len: clip(f.line(row as usize).chars().count() as u32) }
-            }
+            true => Site { file: file as u32, line: row, col: hit.col, len: hit.len.max(1) },
+            false => Site { file: file as u32, line: row, col: 0, len: f.line(row as usize).chars().count() as u32 },
         })
     }
 
@@ -2235,7 +2232,7 @@ impl Page {
         let file = r.repo.files.get(sym.file as usize)?;
         file.analysis.symbols.get(sym.index as usize)?;
         let site = r.repo.sym_site(sym);
-        Some((self.root.join(&file.rel_path), self.symbol_line(sym), site.col as u32))
+        Some((self.root.join(&file.rel_path), self.symbol_line(sym), site.col))
     }
 
     fn selected_names(&self) -> Vec<(String, String, u32)> {
@@ -2300,12 +2297,12 @@ impl Page {
         let PageState::Ready(r) = &self.state else { return false };
         let place = |(rel, line, col): &(String, u32, u32)| {
             let row = self.diffs.get(rel).map_or(*line, |shown| shown.row(*line));
-            Some((r.repo.file_index(rel)? as u32, row, (*col).min(u16::MAX as u32) as u16))
+            Some((r.repo.file_index(rel)? as u32, row, *col))
         };
         let rel = &mut self.selections[at].rel;
         let (what, before) = match found {
             Found::Uses(places) => {
-                let uses: Vec<(u32, u32, u16)> = places.iter().filter_map(place).collect();
+                let uses: Vec<(u32, u32, u32)> = places.iter().filter_map(place).collect();
                 if uses.is_empty() {
                     return false;
                 }
@@ -2318,7 +2315,7 @@ impl Page {
                 ("outgoing calls", RelKind::OutgoingCall)
             }
             Found::Implementations(places) => {
-                let places: Vec<(u32, u32, u16)> = places.iter().filter_map(place).collect();
+                let places: Vec<(u32, u32, u32)> = places.iter().filter_map(place).collect();
                 r.repo.refine_implementations(rel, &places);
                 ("implementations", RelKind::Implementation)
             }

@@ -32,6 +32,8 @@ pub struct Find {
     pub mode: FindIn,
     pub error: Option<String>,
     pub history_at: Option<usize>,
+    pub cache: crate::find::Cache,
+    pub reuse: bool,
 }
 
 /// What the find bar keeps from one opening to the next.

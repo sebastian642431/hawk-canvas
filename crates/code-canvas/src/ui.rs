@@ -25,6 +25,7 @@ mod file_view;
 mod files_tree;
 mod find_bar;
 mod git_panel;
+mod goto;
 mod history_panel;
 mod minimap;
 mod progress_banner;
@@ -272,10 +273,12 @@ fn kind_glyph(kind: &str) -> (&'static str, Color32) {
     (crate::codicons::glyph(name).unwrap_or(icons::CODE), c(color))
 }
 
+#[derive(Default)]
 pub struct QuickOpen {
     pub query: String,
     pub selected: usize,
     pub focus: bool,
+    pub cache: goto::Cache,
 }
 
 pub struct CardPlace {
@@ -1322,7 +1325,7 @@ fn header(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>) {
                 pal().text_dim,
             );
             if resp.clicked() {
-                st.quick = Some(QuickOpen { query: String::new(), selected: 0, focus: true });
+                st.quick = Some(QuickOpen { focus: true, ..Default::default() });
             }
         }
     });
@@ -3910,6 +3913,9 @@ fn help_panel(ui: &mut egui::Ui, keys: &Keymap) {
             "Find",
             vec![
                 ("Go to a file or folder", key(Command::GoToFile)),
+                ("Go to a line of the file in front", key(Command::GoToLine)),
+                ("Go to a symbol of the file in front", key(Command::GoToSymbol)),
+                ("Go to a symbol of the folder", key(Command::GoToWorkspaceSymbol)),
                 ("Search in files", key(Command::SearchInFiles)),
                 ("Find files on the canvas (or in the selected file)", key(Command::Find)),
                 ("Replace in the selected file", key(Command::Replace)),
@@ -5959,6 +5965,7 @@ fn quick_open(
     actions: &mut Vec<Action>,
 ) {
     let in_tab = st.tabs.front().is_some();
+    let current = goto::current_file(page, st.tabs.front_path());
     let Some(q) = &mut st.quick else { return };
     let file_icons = &mut st.file_icons;
     let mut close = false;
@@ -5977,7 +5984,7 @@ fn quick_open(
                     let edit = search_field(
                         ui,
                         &mut q.query,
-                        "Go to a file or folder by name   ·   > for commands",
+                        "Go to a file or folder by name  ·  > commands  ·  : line  ·  @ symbol  ·  # symbols",
                         icons::SEARCH,
                     );
                     if q.focus {
@@ -6060,6 +6067,11 @@ fn quick_open(
                         if esc || (edit.lost_focus() && !enter && !ui.rect_contains_pointer(ui.min_rect())) {
                             close = true;
                         }
+                        return;
+                    }
+
+                    if let Some((mode, _)) = goto::Mode::of(&q.query) {
+                        close = goto::show(ui, q, mode, page, current, &edit, actions);
                         return;
                     }
 
