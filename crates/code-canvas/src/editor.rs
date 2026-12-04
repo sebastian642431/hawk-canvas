@@ -64,6 +64,8 @@ struct Change {
     anchor_before: Option<Pos>,
     others_before: Vec<Caret>,
     joined: bool,
+    ends_removed: Vec<bool>,
+    ends_inserted: Vec<bool>,
 }
 
 pub struct Editor {
@@ -303,7 +305,7 @@ impl Editor {
                 Some((a, b, text)) if a < b || !text.is_empty() => {
                     let (from, to) = (shift.map(a), shift.map(b));
                     let removed = self.range_text(from, to);
-                    let end = self.splice(from, to, &text);
+                    let (end, ends_removed, ends_inserted) = self.splice_kept(from, to, &text);
                     if self.saved_at.is_some_and(|depth| depth > self.undo.len()) {
                         self.saved_at = None;
                     }
@@ -316,6 +318,8 @@ impl Editor {
                         anchor_before: primary.anchor,
                         others_before,
                         joined: done > 0,
+                        ends_removed,
+                        ends_inserted,
                     });
                     shift.after(b, to, end);
                     (floor, done) = (b, done + 1);
@@ -339,6 +343,16 @@ impl Editor {
     }
 
     fn splice(&mut self, start: Pos, end: Pos, text: &str) -> Pos {
+        self.splice_kept(start, end, text).0
+    }
+
+    fn put_ends(&mut self, at: usize, ends: &[bool]) {
+        if at + ends.len() <= self.ends.len() {
+            self.ends[at..at + ends.len()].copy_from_slice(ends);
+        }
+    }
+
+    fn splice_kept(&mut self, start: Pos, end: Pos, text: &str) -> (Pos, Vec<bool>, Vec<bool>) {
         let head = self.lines[start.line][..byte_at(&self.lines[start.line], start.col)].to_string();
         let tail = self.lines[end.line][byte_at(&self.lines[end.line], end.col)..].to_string();
         let mut new: Vec<String> = text.split('\n').map(str::to_string).collect();
@@ -354,9 +368,11 @@ impl Editor {
             _ => self.windows,
         };
         let ends: Vec<bool> = (0..new.len()).map(end_of).collect();
+        let removed_ends = old.clone();
+        let inserted_ends = ends.clone();
         self.ends.splice(start.line..=end.line, ends);
         self.lines.splice(start.line..=end.line, new);
-        end_pos
+        (end_pos, removed_ends, inserted_ends)
     }
 
     fn replace(&mut self, start: Pos, end: Pos, text: &str) {
@@ -373,8 +389,12 @@ impl Editor {
             anchor_before: self.anchor,
             others_before: std::mem::take(&mut self.others),
             joined: false,
+            ends_removed: Vec::new(),
+            ends_inserted: Vec::new(),
         };
-        self.caret = self.splice(start, end, &change.inserted);
+        let (caret, ends_removed, ends_inserted) = self.splice_kept(start, end, &change.inserted);
+        let change = Change { ends_removed, ends_inserted, ..change };
+        self.caret = caret;
         self.anchor = None;
         self.goal = None;
         self.whole_words = false;
@@ -518,6 +538,7 @@ impl Editor {
         }
         while let Some(change) = self.undo.pop() {
             self.splice(change.at, Self::end_of(change.at, &change.inserted), &change.removed);
+            self.put_ends(change.at.line, &change.ends_removed);
             let head = !change.joined;
             if head {
                 self.caret = self.clamp(change.caret_before);
@@ -540,6 +561,7 @@ impl Editor {
         let mut ends = Vec::new();
         loop {
             ends.push(self.splice(change.at, Self::end_of(change.at, &change.removed), &change.inserted));
+            self.put_ends(change.at.line, &change.ends_inserted);
             self.undo.push(change);
             match self.redo.pop() {
                 Some(next) if next.joined => change = next,
@@ -612,14 +634,15 @@ impl Editor {
 
     pub fn edit_before(&mut self, from: Pos, to: Pos, text: &str) -> bool {
         let (caret, anchor) = (self.caret, self.anchor);
-        if to.line >= caret.line || from > to {
+        let (from, to) = (self.clamp(from), self.clamp(to));
+        let inside = |p: Pos| from < p && p < to;
+        if from > to || inside(caret) || anchor.is_some_and(inside) {
             return false;
         }
-        let lines = self.lines.len();
+        let end = Self::end_of(from, &text.replace("\r\n", "\n").replace('\r', "\n"));
+        let moved = |p: Pos| if p >= to { Self::moved(p, to, end) } else { p };
         self.replace(from, to, text);
-        let added = self.lines.len() as isize - lines as isize;
-        let moved = |p: Pos| Pos::new((p.line as isize + added).max(0) as usize, p.col);
-        (self.caret, self.anchor) = (moved(caret), anchor.map(moved));
+        (self.caret, self.anchor) = (self.clamp(moved(caret)), anchor.map(|a| self.clamp(moved(a))));
         true
     }
 
@@ -658,11 +681,8 @@ impl Editor {
         });
     }
 
-    pub fn tab(&mut self) {
+    fn indent_step(&self) -> (bool, usize) {
         let uses_tabs = self.lines.iter().any(|l| l.starts_with('\t'));
-        if uses_tabs {
-            return self.insert("\t");
-        }
         let step = self
             .lines
             .iter()
@@ -670,11 +690,77 @@ impl Editor {
             .filter(|n| *n > 0 && *n <= 8)
             .min()
             .unwrap_or(TAB_WIDTH);
+        (uses_tabs, step)
+    }
+
+    pub fn tab(&mut self) {
+        if self.carets().iter().any(|c| c.selection().is_some_and(|(a, b)| a.line != b.line)) {
+            return self.reindent(false);
+        }
+        let (uses_tabs, step) = self.indent_step();
+        if uses_tabs {
+            return self.insert("\t");
+        }
         self.edit_each(|e, c| {
             let (start, end) = c.span();
             let col = e.display_col(start);
             Some((start, end, " ".repeat(step - col % step)))
         });
+    }
+
+    pub fn outdent(&mut self) {
+        self.reindent(true);
+    }
+
+    fn reindent(&mut self, out: bool) {
+        let carets = self.carets();
+        let mut touched: Vec<usize> = Vec::new();
+        for c in &carets {
+            let (a, b) = c.span();
+            let last = if b.col == 0 && b.line > a.line { b.line - 1 } else { b.line };
+            touched.extend(a.line..=last);
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let (Some(&top), Some(&bottom)) = (touched.first(), touched.last()) else { return };
+        let (uses_tabs, step) = self.indent_step();
+        let mut shifts: Vec<(usize, isize)> = Vec::new();
+        let mut lines: Vec<String> = self.lines[top..=bottom].to_vec();
+        for &i in &touched {
+            let line = &mut lines[i - top];
+            let delta: isize = if out {
+                let n = if line.starts_with('\t') {
+                    1
+                } else {
+                    (line.len() - line.trim_start_matches(' ').len()).min(step)
+                };
+                line.drain(..n);
+                -(n as isize)
+            } else if line.is_empty() {
+                0
+            } else if uses_tabs {
+                line.insert(0, '\t');
+                1
+            } else {
+                line.insert_str(0, &" ".repeat(step));
+                step as isize
+            };
+            shifts.push((i, delta));
+        }
+        if shifts.iter().all(|(_, d)| *d == 0) {
+            return;
+        }
+        let map = |p: Pos| match shifts.binary_search_by_key(&p.line, |(l, _)| *l) {
+            Ok(k) if p.col > 0 => Pos::new(p.line, (p.col as isize + shifts[k].1).max(0) as usize),
+            _ => p,
+        };
+        let moved: Vec<Caret> =
+            carets.iter().map(|c| Caret { at: map(c.at), anchor: c.anchor.map(map), goal: None }).collect();
+        let end = Pos::new(bottom, self.line_len(bottom));
+        self.replace(Pos::new(top, 0), end, &lines.join("\n"));
+        let mut moved = moved.into_iter();
+        let primary = moved.next().unwrap_or(Caret::new(Pos::default()));
+        self.settle(primary, moved.collect());
     }
 
     pub fn backspace(&mut self) {
@@ -1147,7 +1233,10 @@ four",
         assert_eq!(e.caret, Pos::new(5, 19));
         assert_eq!(e.line(0), "use std::collections::HashMap;");
         assert_eq!(e.line(5), "    let m = HashMap");
-        assert!(!e.edit_before(Pos::new(5, 0), Pos::new(5, 4), ""), "not on the caret's own line");
+        assert!(!e.edit_before(Pos::new(5, 5), Pos::new(6, 0), ""), "cutting through the caret is refused");
+        assert!(e.edit_before(Pos::new(5, 0), Pos::new(5, 4), ""));
+        assert_eq!(e.caret, Pos::new(5, 15));
+        assert!(e.undo());
         assert!(e.edit_before(Pos::new(0, 0), Pos::new(2, 0), ""));
         assert_eq!(e.caret, Pos::new(3, 19));
         assert!(e.undo() && e.undo());
@@ -1444,5 +1533,120 @@ four",
         assert_eq!(e.caret, Pos::new(1, 1));
         e.right(false);
         assert_eq!(e.caret, Pos::new(1, 1), "the end of the text is the end");
+    }
+
+    fn select_lines(e: &mut Editor, from: Pos, to: Pos) {
+        at(e, from.line, from.col);
+        e.move_to(to, true);
+    }
+
+    #[test]
+    fn tab_indents_every_selected_line_and_shift_tab_undoes_it() {
+        let src = "fn a() {\n    x();\n    y();\n}\n";
+        let mut e = Editor::open("a.rs".into(), src);
+        select_lines(&mut e, Pos::new(0, 3), Pos::new(2, 2));
+        e.tab();
+        assert_eq!(e.text(), "    fn a() {\n        x();\n        y();\n}\n");
+        assert_eq!(e.selection(), Some((Pos::new(0, 7), Pos::new(2, 6))));
+        e.outdent();
+        assert_eq!(e.text(), src);
+        assert_eq!(e.selection(), Some((Pos::new(0, 3), Pos::new(2, 2))));
+    }
+
+    #[test]
+    fn reversed_selection_keeps_its_direction() {
+        let src = "a\nb\nc\n";
+        let mut e = Editor::open("a.txt".into(), src);
+        select_lines(&mut e, Pos::new(2, 1), Pos::new(0, 0));
+        e.tab();
+        assert_eq!(e.text(), "    a\n    b\n    c\n");
+        assert_eq!(e.caret, Pos::new(0, 0));
+        assert_eq!(e.anchor, Some(Pos::new(2, 5)));
+        e.outdent();
+        assert_eq!(e.text(), src);
+    }
+
+    #[test]
+    fn tab_indented_files_indent_with_tabs() {
+        let src = "\tone\n\ttwo\n";
+        let mut e = Editor::open("a.go".into(), src);
+        select_lines(&mut e, Pos::new(0, 1), Pos::new(1, 2));
+        e.tab();
+        assert_eq!(e.text(), "\t\tone\n\t\ttwo\n");
+        e.outdent();
+        assert_eq!(e.text(), src);
+    }
+
+    #[test]
+    fn tab_over_several_lines_is_one_undo_step() {
+        let src = "a\nb\nc\n";
+        let mut e = Editor::open("a.txt".into(), src);
+        select_lines(&mut e, Pos::new(0, 0), Pos::new(2, 1));
+        e.tab();
+        assert!(e.undo());
+        assert_eq!(e.text(), src);
+        assert!(!e.dirty);
+    }
+
+    #[test]
+    fn tab_inside_one_line_still_replaces_the_selection() {
+        let mut e = Editor::open("a.txt".into(), "hello\n");
+        select_lines(&mut e, Pos::new(0, 1), Pos::new(0, 3));
+        e.tab();
+        assert_eq!(e.text(), format!("h{}lo\n", " ".repeat(TAB_WIDTH - 1)));
+    }
+
+    #[test]
+    fn shift_tab_without_a_selection_outdents_the_line() {
+        let mut e = Editor::open("a.txt".into(), "    a\n    b\n");
+        at(&mut e, 0, 6);
+        e.outdent();
+        assert_eq!(e.text(), "a\n    b\n");
+        assert_eq!(e.caret, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn undo_in_a_crlf_file_keeps_the_endings_and_the_saved_state() {
+        let src = "one\r\ntwo\r\nthree\r\n";
+        let mut e = Editor::open("a.txt".into(), src);
+        at(&mut e, 0, 3);
+        e.delete();
+        e.delete();
+        assert_eq!(e.text(), "onewo\r\nthree\r\n");
+        e.insert("\n");
+        assert!(e.undo());
+        assert!(e.undo());
+        assert!(e.undo());
+        assert_eq!(e.text(), src);
+        assert!(!e.dirty);
+        assert!(e.redo());
+        assert!(e.redo());
+        assert!(e.redo());
+        assert_eq!(e.text(), "one\r\nwo\r\nthree\r\n");
+    }
+
+    #[test]
+    fn undo_of_a_mixed_file_restores_each_line_ending() {
+        let src = "a\r\nb\nc\r\n";
+        let mut e = Editor::open("a.txt".into(), src);
+        at(&mut e, 0, 1);
+        e.move_to(Pos::new(2, 0), true);
+        e.delete_selected();
+        assert!(e.undo());
+        assert_eq!(e.text(), src);
+    }
+
+    #[test]
+    fn an_additional_edit_on_the_caret_line_is_applied_and_the_caret_follows() {
+        let mut e = Editor::open("a.ts".into(), "import x;\nfoo(bar)\n");
+        at(&mut e, 1, 7);
+        assert!(e.edit_before(Pos::new(1, 0), Pos::new(1, 0), "await "));
+        assert_eq!(e.line(1), "await foo(bar)");
+        assert_eq!(e.caret, Pos::new(1, 13));
+        assert!(e.edit_before(Pos::new(0, 0), Pos::new(0, 0), "// hi\n"));
+        assert_eq!(e.caret, Pos::new(2, 13));
+        assert!(e.edit_before(Pos::new(2, 14), Pos::new(2, 14), ";"));
+        assert_eq!(e.caret, Pos::new(2, 13));
+        assert_eq!(e.text(), "// hi\nimport x;\nawait foo(bar);\n");
     }
 }
