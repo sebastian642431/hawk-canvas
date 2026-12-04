@@ -1,0 +1,17 @@
+title: A command that prints 200 MB does not freeze the app or grow its memory without bound: the output is read a bounded amount per frame, the shell waits on the pipe, and the end of the flood still arrives
+folders: rust-small
+limit: 150
+expect-log: console: .*bash.* in .*rust-small
+expect-log: script: console tab 1 shows 'flood-done'
+forbid-log: WARN.*script
+forbid-log: console: .* did not start
+forbid-log: is not tied to the app
+absent-process: cc-qa-flood
+
+wait 3000
+console node -e "const b='x'.repeat(1023)+'\n';for(let i=0;i<200000;i++)process.stdout.write(b);console.log('flood-done')" cc-qa-flood
+wait 2000
+mark a-flood-running
+wait 60000
+term has 1 flood-done
+mark b-flood-done
