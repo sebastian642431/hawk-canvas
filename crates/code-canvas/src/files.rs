@@ -311,13 +311,13 @@ mod tests {
         let dir = scratch("readonly");
         let file = dir.join("a.txt");
         std::fs::write(&file, "old").unwrap();
-        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        let original = std::fs::metadata(&file).unwrap().permissions();
+        let mut permissions = original.clone();
         permissions.set_readonly(true);
-        std::fs::set_permissions(&file, permissions.clone()).unwrap();
+        std::fs::set_permissions(&file, permissions).unwrap();
         assert!(write_atomic(&file, b"new").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&file, permissions).unwrap();
+        std::fs::set_permissions(&file, original).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
