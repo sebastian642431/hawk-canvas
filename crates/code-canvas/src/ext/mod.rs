@@ -2304,17 +2304,6 @@ impl Extensions {
             .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
     }
 
-    pub fn decorations_under<'a>(&'a self, root: &Path) -> impl Iterator<Item = (&'a str, &'a FileDecorations)> + 'a {
-        let prefix = folder_prefix(root);
-        let len = prefix.len();
-        let under = move |key: &String, path: &String| key.starts_with(&prefix) && path.len() == key.len();
-        self.decorations
-            .iter()
-            .chain(self.own_decorations.iter())
-            .filter(move |(key, d)| under(key, &d.path))
-            .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
-    }
-
     pub fn set_own_decorations(&mut self, path: &str, key: &str, items: Vec<Decoration>) {
         let path = path.replace('\\', "/");
         let at = path_key(&path);
@@ -2772,10 +2761,9 @@ mod tests {
             &json!({ "type": "decorations", "path": "C:\\Work\\App\\a.ts", "key": "k1", "items": [item] }),
             &mut events,
         );
-        let root = if cfg!(windows) { "c:\\work\\app" } else { "C:/Work/App" };
-        let found: Vec<_> = ext.decorations_under(Path::new(root)).collect();
-        assert_eq!(found[0].0, "a.ts");
-        assert_eq!(found[0].1.by_type["k1"][0].text, "boom");
+        let root = if cfg!(windows) { r"c:\work\app\a.ts" } else { "C:/Work/App/a.ts" };
+        let found: Vec<_> = ext.decorations_for(Path::new(root)).collect();
+        assert_eq!(found[0].by_type["k1"][0].text, "boom");
         ext.on_message(
             &json!({ "type": "decorations", "path": "C:\\Work\\App\\a.ts", "key": "k1", "items": [] }),
             &mut events,

@@ -4158,6 +4158,31 @@ line numbers, pending draining to idle, theme switch, grammar paint, file edits
 while zoomed at Lines LOD). The shaped-count field is cumulative within a window
 frame, so a caller summing per-pane snapshots will overcount. Benchmark 10 KB/1 MB/
 10 MB long lines at the start and far right, then edit and switch files.
+
+## W2-F overlay work package (2026-12-04)
+
+Confirmed cx-render#6/#7/#8/#9 and cl-render#9/#10/#11 against the worktree code. No finding was discarded as false.
+
+Implemented within overlay.rs and the lens area of ext/views.rs:
+
+- Visible-node traversal drives diagnostic, decoration and lens lookup through the existing normalized absolute-path maps. Host and application-owned decorations both remain visible. Paths are resolved from current layout nodes, avoiding stale numeric file IDs after renames or reloads.
+- Lens responses sort by line/column once and retain line-group ranges. Rendering binary-searches those groups against visible display-line ranges, including diff row mapping. Decorations reject off-screen rows before reading/counting their text, but still enumerate annotations within each visible file.
+- Relation indexes rebuild with build_curves, whose existing callers invalidate on selection, relation and layout changes. The single active-page cache maps file groups to layout anchors so collapsed-folder chips survive. Visible anchors select relation indices; sorting/deduplication preserves relation ordering. The build fallback also refreshes when curves_dirty is set.
+- Commit changes are indexed by path on first use after the page/commit hash/file count changes. Commit files are immutable after poll_commit replaces the loading vector; working-tree changes use GitState::change and its existing sorted lookup. The intermediate repository-wide marked vector is gone. This cache retains only the active commit and clears on leaving commit view.
+- Label and chip collisions use a uniform screen grid. Fitted label results use a 512-entry LRU cache. Cache misses use Unicode-safe binary search instead of decrementing the prefix one character at a time. Exact font-size and width bits remain in the fit key; this does not implement shared shaping buckets.
+
+Remaining scope boundaries:
+
+- cl-render#9 remains open. Ready owns Repo/Layout/Deps directly, and app.rs clears curves_dirty immediately after synchronous build_curves. A safe worker/result lifecycle and dependency revision need Page ownership/invalidation and app redraw polling changes, which W2-F is not allowed to edit. No pointer/length heuristic substitutes for a dependency revision.
+- cl-render#10 is partially addressed. TextLayer exposes measure only, not glyph advances; shaping buckets, TextArea scaling and cumulative glyph advances require canvas-render/src/text.rs, owned by W2-E/W2-G. Binary-search fitting is the audit's fallback, not the complete PLAN spec.
+- cx-render#7 is partially addressed. Lens grouping and visible-range queries are implemented. Decoration per-line indexes require updates in ext/mod.rs (host messages and set_own_decorations), outside this package. Normalized lens titles still use plain_title for visible groups.
+- update_bench.rs is outside the listed write scope and belongs to canvas-render, which cannot depend on the application overlay module. No benchmark case was added there. The extension lookup test seeds 10,000 off-screen map entries; this is a regression test, not a measured performance result.
+- decorations_under in ext/mod.rs now has only its existing test caller. The verifier should remove it or gate it with cfg(test) if dead_code is reported; that producer file was not edited here.
+
+Validation: ran rustfmt directly on the two changed Rust files and git diff --check. Did not invoke Cargo, build, execute tests, launch the app, or commit, per task instructions. Added seven unit tests: collision-grid equivalence to linear placement, Unicode fitting/probe bound, fit-cache LRU eviction, relation file grouping/replacement, commit cache refresh, lens grouping/order, and per-file extension lookup/removal with off-screen entries.
+
+Verifier: run workspace formatting/clippy/tests; exercise canvas labels, multi-column/wrapped/diff lenses, collapsed-folder relation chips, rename/reload, switching commits and pages, and both host/application-owned decorations. Measure fixed-viewport overlay cost with growing off-screen annotation and commit counts. Confirm relation invalidation when extension results replace an existing selection. No runtime or performance improvement has been measured in this package.
+
 ## Test helpers spawn console programs without a window
 Every console program a test starts (git in the git.rs test repos, cmd mklink in the
 extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
@@ -4241,5 +4266,6 @@ user's screen. Production spawns of console programs already set the flag.
   check-ignore`) on a "disk looks" worker thread (app/disk_looks.rs); the frame loop takes
   the answers in. Direct callers (saving over a changed file, sharing, branch switch end,
   follow again) still take the change in at once, since they act on it right after.
+
 
 
