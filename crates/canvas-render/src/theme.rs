@@ -96,6 +96,7 @@ theme! {
         rel_out: "Outgoing calls";
         dep_out: "What the selection imports";
         dep_in: "What imports the selection";
+        dep_cycle: "Import cycles";
     }
     "Status" {
         problem_error: "Errors";
