@@ -32,6 +32,9 @@ mod rebase_panel;
 mod search_panel;
 mod settings;
 mod versions_menu;
+mod web_card;
+
+pub use web_card::{ShownWeb, Trail, WebOp};
 
 use crate::keys::{Command, Keymap};
 
@@ -378,6 +381,8 @@ pub struct UiState {
     pub pen: crate::doodle::Pen,
     pub doodles: Vec<(Vec<Pos2>, f32, Color32)>,
     pub rubber: Option<(Pos2, f32)>,
+    pub web: Vec<ShownWeb>,
+    pub web_trails: Vec<[Pos2; 2]>,
     pub commit_ai: crate::commit_ai::Settings,
     file_icons: FileIcons,
     /// The views of a container's card that are folded away, by view id.
@@ -473,6 +478,8 @@ impl Default for UiState {
             pen: Default::default(),
             doodles: Vec::new(),
             rubber: None,
+            web: Vec::new(),
+            web_trails: Vec::new(),
             commit_ai: Default::default(),
             file_icons: FileIcons::default(),
             tree_shut: Default::default(),
@@ -678,6 +685,7 @@ impl UiState {
 }
 
 pub enum Action {
+    Web(WebOp),
     Tree(TreeOp),
     TrustFolders,
     ShowChurn,
@@ -1114,7 +1122,10 @@ pub fn build(
         st.pictures.clear();
         st.doodles.clear();
         st.rubber = None;
+        st.web.clear();
+        st.web_trails.clear();
     }
+    web_card::paint(ui, &on_canvas, st, actions);
     for (picture, at) in st.pictures.drain(..) {
         on_canvas.image(picture, at, whole, Color32::WHITE);
     }
@@ -5285,6 +5296,10 @@ pub enum Asked {
         folder: std::path::PathBuf,
         forget: bool,
     },
+    WebAddress {
+        card: Option<(usize, u64)>,
+        name: String,
+    },
     Overwrite {
         folder: std::path::PathBuf,
         path: String,
@@ -5592,7 +5607,7 @@ fn ask_modal(ctx: &egui::Context, st: &mut UiState, actions: &mut Vec<Action>) {
         });
     if let Some(answer) = answer {
         if let Some(mut ask) = st.ask.take() {
-            if let Asked::GitNamed { name, .. } = &mut ask.about {
+            if let Asked::GitNamed { name, .. } | Asked::WebAddress { name, .. } = &mut ask.about {
                 *name = std::mem::take(&mut ask.typed);
             }
             actions.push(Action::Answered(ask.about, answer));
@@ -5605,6 +5620,7 @@ pub enum MenuOn {
     Canvas,
     Folder { path: String, collapsed: bool },
     File { path: String },
+    Web { page: usize, id: u64, follow_here: bool, live: bool },
 }
 
 pub struct CardMenu {
@@ -5700,12 +5716,15 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
                         chosen.push(Action::ToggleCollapsed(path.clone()));
                     }
                 }
+                MenuOn::Web { page, id, follow_here, live } => {
+                    web_menu(ui, (*page, *id), *follow_here, *live, &mut chosen)
+                }
                 MenuOn::Canvas => {}
             }
             let target = match &on {
                 MenuOn::File { path } => Some((path.clone(), false)),
                 MenuOn::Folder { path, .. } => Some((path.clone(), true)),
-                MenuOn::Canvas => None,
+                MenuOn::Canvas | MenuOn::Web { .. } => None,
             };
             if let Some((path, is_dir)) = &target {
                 let inside = !path.is_empty();
@@ -5785,6 +5804,48 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
         actions.extend(chosen);
         st.card_menu = None;
     }
+}
+
+fn web_menu(ui: &mut egui::Ui, at: (usize, u64), follow_here: bool, live: bool, chosen: &mut Vec<Action>) {
+    let (page, id) = at;
+    let globe = crate::codicons::glyph("globe").unwrap_or(icons::NETWORK);
+    if !live && menu_row(ui, globe, "Show the page live") {
+        chosen.push(Action::Web(WebOp::Focus(page, id)));
+    }
+    if live && menu_row(ui, icons::REFRESH_CW, "Reload") {
+        chosen.push(Action::Web(WebOp::Go(page, id, crate::webview::WebGo::Reload)));
+    }
+    if menu_row(ui, icons::PENCIL, "Go to an address…") {
+        chosen.push(Action::Web(WebOp::Ask(Some(at))));
+    }
+    let follow = match follow_here {
+        true => "Open links as new cards",
+        false => "Follow links in this card",
+    };
+    if menu_row(ui, icons::WAYPOINTS, follow) {
+        chosen.push(Action::Web(WebOp::FollowHere(page, id, !follow_here)));
+    }
+    let outside = crate::codicons::glyph("link-external").unwrap_or(icons::ARROW_RIGHT);
+    if menu_row(ui, outside, "Open in the browser") {
+        chosen.push(Action::Web(WebOp::Outside(page, id)));
+    }
+    menu_gap(ui);
+    if menu_row(ui, icons::SCAN, "Fit trail") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::Fit, Some(at))));
+    }
+    if menu_row(ui, icons::LAYOUT_GRID, "Tidy trail") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::Tidy, Some(at))));
+    }
+    if menu_row(ui, icons::GIT_BRANCH, "Close branch") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::CloseBranch, Some(at))));
+    }
+    if menu_row(ui, icons::NETWORK, "Close children") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::CloseChildren, Some(at))));
+    }
+    if menu_row(ui, icons::X, "Close the page") {
+        chosen.push(Action::Web(WebOp::Close(page, id)));
+    }
+    menu_gap(ui);
 }
 
 fn commit_bar(ctx: &egui::Context, st: &mut UiState, page: Option<&Page>, canvas: Rect, actions: &mut Vec<Action>) {
@@ -5876,6 +5937,11 @@ fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(Strin
         ("Find Files and Folders on the Canvas (or in the Selected File)".into(), Action::Find(FindOp::Open)),
         ("Replace in the Selected File".into(), Action::Find(FindOp::OpenReplace)),
         ("Markdown: Open Preview".into(), Action::PreviewSelected),
+        ("Web: Open a Page…".into(), Action::Web(WebOp::Ask(None))),
+        ("Web: Fit Trail".into(), Action::Web(WebOp::Trail(Trail::Fit, None))),
+        ("Web: Tidy Trail".into(), Action::Web(WebOp::Trail(Trail::Tidy, None))),
+        ("Web: Close Branch".into(), Action::Web(WebOp::Trail(Trail::CloseBranch, None))),
+        ("Web: Close Children".into(), Action::Web(WebOp::Trail(Trail::CloseChildren, None))),
         ("View: Explorer".into(), Action::Show(Panel::Files)),
         ("View: Search".into(), Action::Show(Panel::Search)),
         ("View: Source Control".into(), Action::Show(Panel::Changes)),

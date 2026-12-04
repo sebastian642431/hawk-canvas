@@ -39,6 +39,7 @@ pub struct PageSession {
     pub hidden: Vec<String>,
     pub tree_open: Vec<String>,
     pub arranged: bool,
+    pub web: Vec<crate::web_card::WebCard>,
 }
 
 pub fn data_dir() -> PathBuf {

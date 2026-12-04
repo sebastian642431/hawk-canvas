@@ -40,6 +40,8 @@ pub struct Prefs {
     #[serde(skip_serializing)]
     pub docked: Vec<String>,
     pub console_profile: String,
+    pub web_follow_here: bool,
+    pub web_two_live: bool,
 }
 
 impl Default for Prefs {
@@ -78,6 +80,8 @@ impl Default for Prefs {
             grammars_everywhere: false,
             share_relay: false,
             relay: String::new(),
+            web_follow_here: false,
+            web_two_live: false,
             other_panel: false,
             docked: Vec::new(),
             console_profile: String::new(),

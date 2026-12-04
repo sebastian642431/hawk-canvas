@@ -189,6 +189,7 @@ pub struct Page {
     pub narrowed_to: Option<usize>,
     pub editors: std::collections::HashMap<String, Editor>,
     pub doodles: Vec<crate::doodle::Stroke>,
+    pub web: crate::web_card::WebCards,
     pub editing: Option<String>,
     pub curves_node: Option<usize>,
     pub dep_edges: (usize, usize),
@@ -531,6 +532,7 @@ impl Page {
             narrowed_to: None,
             editors: Default::default(),
             doodles: Vec::new(),
+            web: Default::default(),
             editing: None,
             curves_node: None,
             dep_edges: (0, 0),
@@ -592,6 +594,7 @@ impl Page {
             page.filter.hidden = s.hidden.iter().cloned().collect();
             page.tree_open = s.tree_open.iter().cloned().collect();
             page.arranged = s.arranged;
+            page.web = crate::web_card::WebCards::from_saved(s.web.clone());
             page.restore_camera = s.camera.map(|(center, zoom)| Camera { center, zoom });
         }
         if scan {
@@ -658,6 +661,7 @@ impl Page {
             hidden: sorted(&self.filter.hidden),
             tree_open: sorted(&self.tree_open),
             arranged: self.arranged,
+            web: self.web.saved(),
         }
     }
 

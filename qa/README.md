@@ -58,6 +58,7 @@ quit
 | `registry` | `on`: package registries of its own for the run (`qa/fake/registry.py`, `CODE_CANVAS_REGISTRY` points the app at them) and `QA_NPM_TOKEN` set, with a user `.npmrc` of the run (`NPM_CONFIG_USERCONFIG`) whose `_authToken` for the private registry reads it, as a real token lives in the user's file: a project `.npmrc` never expands variables; `no-token`: the same without the token. Each request is written to `registry.log` of the run; a private package asked where it must not be writes `leak.txt` there. |
 | `extensions` | Folders of `qa/fake` put in the run's extensions folder before it starts: `relations-extension` plays a language server, `views-extension` gives code lenses and tree views, `grammar-extension` brings only grammars (made-up languages, one in a property list, an injection, and one for Rust); `trust-extension` plays ESLint (cannot run in a folder not trusted) and `limited-extension` plays TypeScript (runs, without `qa.limited.path` from the folder): each writes a line to a file of the first folder when it starts; `write-extension` asks the app (command `qa.write.outside`) to change a file of the folder next to the first; `child-extension` leaves a detached process writing to `qa-alive.txt`; `webview-extension` brings two webview views of the bars (`qa.chat`, `qa.pad`) and one of VS Code's panel (`qa.log`, a tab of the console) whose pages keep a count and a text in memory only, and write to `qa-pages.txt` each time they load and what they hold when `page window.qa.report()` asks: a page loaded again shows there. |
 | `relay` | `on`: a relay of its own for the run (`canvas-relay.exe` next to the program, listening on `127.0.0.1` at a random port, stopped at the end); `{RELAY}` in the steps is its address, so `share relay {RELAY}` before `share start` shares through it. What it printed is in `relay.log` of the run. |
+| `web` | `on`: web pages of its own for the run (`qa/fake/web`, served by `python -m http.server` on `127.0.0.1` at a random port, stopped at the end); `{WEB}` in the steps is its address, so `web open {WEB}/index.html` opens its first page as a card. What it was asked is in `web.log` of the run. |
 | `relay-expect-log` | As `expect-log`, for what the relay printed. May repeat. |
 
 A line `=== again` starts a part that is run after the app has ended: the app
@@ -67,7 +68,7 @@ remembered is what is being tested). Its pictures are `again-<name>.png`, and
 
 In steps and in `expect-file`, `{FIX}` is the folder of the fixtures, `{WORK}`
 the folder of the run, `{REPO}` this repository, `{RELAY}` the address of the
-run's relay (with `relay: on`). In an `agent` step they are
+run's relay (with `relay: on`), `{WEB}` that of its web pages (with `web: on`). In an `agent` step they are
 written with forward slashes, because what follows is JSON (in a `touch` step
 too: it can append a line of JSON to a file, such as a session of Codex).
 

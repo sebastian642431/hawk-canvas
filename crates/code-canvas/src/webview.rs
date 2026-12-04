@@ -25,6 +25,55 @@ pub struct PageKey {
     pub alt: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub url: String,
+    pub outside: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WebGo {
+    Back,
+    Forward,
+    Reload,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WebEvent {
+    Title(String),
+    Address(String),
+    Loaded(String),
+    Opens(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    Load,
+    Child,
+    Refuse,
+}
+
+pub fn web_way(url: &str, settled: bool, follow_here: bool) -> Way {
+    if !crate::web_card::allowed(url) {
+        Way::Refuse
+    } else if !settled || follow_here {
+        Way::Load
+    } else {
+        Way::Child
+    }
+}
+
+#[cfg(windows)]
+const WEB_JS: &str = r#"
+(function () {
+  window.alert = () => undefined;
+  window.confirm = () => false;
+  window.prompt = () => null;
+  window.print = () => undefined;
+  window.addEventListener('contextmenu', (e) => e.preventDefault());
+})();
+"#;
+
 #[cfg(windows)]
 const INIT_JS: &str = r#"
 (function () {
@@ -197,6 +246,15 @@ const INIT_JS: &str = r#"
 
   const editing = new Set(['a', 'c', 'v', 'x', 'z', 'y', 'insert', 'backspace', 'delete', 'enter', 'home', 'end',
     'pageup', 'pagedown', 'arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'control', 'shift', 'alt', 'meta']);
+  document.addEventListener('click', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.button !== 0) return;
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a || !/^https?:/i.test(a.href)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    window.ipc.postMessage(JSON.stringify({ outside: a.href }));
+  }, true);
+
   window.addEventListener('keydown', (e) => {
     const key = (e.key || '').toLowerCase();
     const ctrl = e.ctrlKey || e.metaKey;
@@ -286,6 +344,7 @@ mod platform {
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
 
@@ -293,10 +352,14 @@ mod platform {
     use serde_json::Value;
     use wry::dpi::{PhysicalPosition, PhysicalSize};
     use wry::http::{header::CONTENT_TYPE, Request, Response};
-    use wry::{WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+    use wry::{
+        NewWindowResponse, PageLoadEvent, PermissionResponse, WebContext, WebView, WebViewBuilder,
+        WebViewBuilderExtWindows, WebViewExtWindows,
+    };
 
     use super::{
-        decode, opens_links, own_page, theme_json, PageKey, PageMessage, PageNote, PageWheel, INIT_JS, ORIGIN,
+        decode, opens_links, own_page, theme_json, web_way, Link, PageKey, PageMessage, PageNote, PageWheel, Way,
+        WebEvent, WebGo, INIT_JS, ORIGIN, WEB_JS,
     };
 
     #[derive(Default)]
@@ -337,11 +400,100 @@ mod platform {
             mode: i32,
         ) -> i32;
         fn DeleteObject(object: *mut std::ffi::c_void) -> i32;
+        fn CreateCompatibleDC(dc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn CreateDIBSection(
+            dc: *mut std::ffi::c_void,
+            info: *const BitmapInfo,
+            usage: u32,
+            bits: *mut *mut std::ffi::c_void,
+            section: *mut std::ffi::c_void,
+            offset: u32,
+        ) -> *mut std::ffi::c_void;
+        fn SelectObject(dc: *mut std::ffi::c_void, object: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn DeleteDC(dc: *mut std::ffi::c_void) -> i32;
     }
 
     #[link(name = "user32")]
     extern "system" {
         fn SetWindowRgn(window: *mut std::ffi::c_void, region: *mut std::ffi::c_void, redraw: i32) -> i32;
+        fn PrintWindow(window: *mut std::ffi::c_void, dc: *mut std::ffi::c_void, flags: u32) -> i32;
+        fn GetClientRect(window: *mut std::ffi::c_void, rect: *mut WinRect) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bits: u16,
+        compression: u32,
+        image_size: u32,
+        x_per_metre: i32,
+        y_per_metre: i32,
+        used: u32,
+        important: u32,
+        colours: [u32; 1],
+    }
+
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    const LARGEST_PICTURE: i32 = 4096;
+
+    fn picture_of(window: *mut std::ffi::c_void) -> Option<egui::ColorImage> {
+        let mut area = WinRect::default();
+        if unsafe { GetClientRect(window, &mut area) } == 0 {
+            return None;
+        }
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        if w <= 0 || h <= 0 || w > LARGEST_PICTURE || h > LARGEST_PICTURE {
+            return None;
+        }
+        let info = BitmapInfo {
+            size: 40,
+            width: w,
+            height: -h,
+            planes: 1,
+            bits: 32,
+            compression: 0,
+            image_size: 0,
+            x_per_metre: 0,
+            y_per_metre: 0,
+            used: 0,
+            important: 0,
+            colours: [0],
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, std::ptr::null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let before = SelectObject(dc, bitmap);
+            let printed = PrintWindow(window, dc, PW_RENDERFULLCONTENT) != 0;
+            let picture = printed.then(|| {
+                let bgra = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+                let pixels = bgra.chunks_exact(4).map(|p| egui::Color32::from_rgb(p[2], p[1], p[0])).collect();
+                egui::ColorImage::new([w as usize, h as usize], pixels)
+            });
+            SelectObject(dc, before);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            picture
+        }
     }
 
     fn cut_out(web: &WebView, holes: &[[i32; 4]]) {
@@ -400,9 +552,23 @@ mod platform {
         keys: Vec<PageKey>,
         wheels: Vec<PageWheel>,
         notes: Vec<(String, PageNote)>,
-        links: Vec<String>,
+        links: Vec<Link>,
         follow: bool,
         hidden_at: Option<std::time::Instant>,
+        web: HashMap<String, WebPage>,
+        web_tx: Sender<(String, WebEvent)>,
+        web_rx: Receiver<(String, WebEvent)>,
+        context: Option<WebContext>,
+    }
+
+    struct WebPage {
+        url: String,
+        follow: Arc<AtomicBool>,
+        settled: Arc<AtomicBool>,
+    }
+
+    fn short(url: &str) -> String {
+        url.chars().take(200).collect()
     }
 
     fn mime(path: &Path) -> &'static str {
@@ -538,6 +704,7 @@ mod platform {
     impl WebViews {
         pub fn new() -> Self {
             let (tx, rx) = mpsc::channel();
+            let (web_tx, web_rx) = mpsc::channel();
             WebViews {
                 shared: Default::default(),
                 views: HashMap::new(),
@@ -550,6 +717,10 @@ mod platform {
                 links: Vec::new(),
                 follow: true,
                 hidden_at: None,
+                web: HashMap::new(),
+                web_tx,
+                web_rx,
+                context: None,
             }
         }
 
@@ -615,7 +786,7 @@ mod platform {
         }
 
         pub fn run(&mut self, script: &str) {
-            for (handle, _) in &self.shown {
+            for (handle, _) in self.shown.iter().filter(|(handle, _)| !self.web.contains_key(handle)) {
                 if let Some(view) = self.views.get(handle) {
                     let _ = view.web.evaluate_script(script);
                 }
@@ -630,6 +801,7 @@ mod platform {
 
         pub fn close(&mut self, handle: &str) {
             self.views.remove(handle);
+            self.web.remove(handle);
             self.shared.lock().unwrap().html.remove(handle);
             self.shown.retain(|(shown, _)| shown != handle);
         }
@@ -647,19 +819,24 @@ mod platform {
             let mut waits = false;
             for (handle, area, holes) in targets {
                 if !self.views.contains_key(handle) {
-                    if !self.has_html(handle) {
+                    let web = self.web.contains_key(handle);
+                    if !web && !self.has_html(handle) {
                         continue;
                     }
                     if self.hidden_at.is_some_and(|at| at.elapsed() < HIDE_SETTLES) {
                         waits = true;
                         continue;
                     }
-                    match self.create(window, handle, area) {
-                        Ok(web) => {
+                    let made = match web {
+                        true => self.create_web(window, handle, area),
+                        false => self.create(window, handle, area),
+                    };
+                    match made {
+                        Ok(made) => {
                             let theme = canvas_render::theme::revision();
                             let view = View {
-                                web,
-                                ready: false,
+                                web: made,
+                                ready: web,
                                 queued: Vec::new(),
                                 theme,
                                 holes: Vec::new(),
@@ -716,6 +893,19 @@ mod platform {
                     self.follow
                 ))
                 .with_browser_accelerator_keys(false)
+                .with_new_window_req_handler({
+                    let (tx, owner) = (self.tx.clone(), handle.to_string());
+                    move |url: String, _| {
+                        let web = url.starts_with("https://") || url.starts_with("http://");
+                        if opens_links(&owner) && web {
+                            let _ = tx.send((owner.clone(), serde_json::json!({ "navigate": url }).to_string()));
+                            crate::ext::wake_ui();
+                        } else {
+                            log::warn!("the page {owner} was kept from opening a window on {}", short(&url));
+                        }
+                        NewWindowResponse::Deny
+                    }
+                })
                 .with_navigation_handler({
                     let (tx, owner) = (self.tx.clone(), handle.to_string());
                     move |url: String| {
@@ -755,21 +945,161 @@ mod platform {
                 .build_as_child(window)
         }
 
+        fn create_web(&mut self, window: &winit::window::Window, handle: &str, area: Rect) -> wry::Result<WebView> {
+            let Some(page) = self.web.get(handle) else { return Err(wry::Error::MessageSender) };
+            let (url, follow, settled) = (page.url.clone(), page.follow.clone(), page.settled.clone());
+            settled.store(false, Ordering::Relaxed);
+            let send = {
+                let (tx, owner) = (self.web_tx.clone(), handle.to_string());
+                move |event: WebEvent| {
+                    let _ = tx.send((owner.clone(), event));
+                    crate::ext::wake_ui();
+                }
+            };
+            let context =
+                self.context.get_or_insert_with(|| WebContext::new(Some(crate::session::data_dir().join("web-pages"))));
+            let owner = handle.to_string();
+            WebViewBuilder::new_with_web_context(context)
+                .with_bounds(bounds(area))
+                .with_focused(false)
+                .with_devtools(false)
+                .with_browser_accelerator_keys(false)
+                .with_initialization_script(WEB_JS)
+                .with_navigation_handler({
+                    let (send, settled, owner) = (send.clone(), settled.clone(), owner.clone());
+                    move |url: String| match web_way(
+                        &url,
+                        settled.load(Ordering::Relaxed),
+                        follow.load(Ordering::Relaxed),
+                    ) {
+                        Way::Load => true,
+                        Way::Child => {
+                            send(WebEvent::Opens(url));
+                            false
+                        }
+                        Way::Refuse => {
+                            log::warn!("the web page {owner} was kept from going to {}", short(&url));
+                            false
+                        }
+                    }
+                })
+                .with_new_window_req_handler({
+                    let (send, owner) = (send.clone(), owner.clone());
+                    move |url: String, _| {
+                        match crate::web_card::allowed(&url) {
+                            true => send(WebEvent::Opens(url)),
+                            false => log::warn!("the web page {owner} was kept from opening {}", short(&url)),
+                        }
+                        NewWindowResponse::Deny
+                    }
+                })
+                .with_download_started_handler({
+                    let owner = owner.clone();
+                    move |url: String, _: &mut PathBuf| {
+                        log::warn!("the web page {owner} was kept from downloading {}", short(&url));
+                        false
+                    }
+                })
+                .with_permission_handler({
+                    let owner = owner.clone();
+                    move |kind| {
+                        log::warn!("the web page {owner} was refused the permission {kind:?}");
+                        PermissionResponse::Deny
+                    }
+                })
+                .with_document_title_changed_handler({
+                    let send = send.clone();
+                    move |title: String| send(WebEvent::Title(title))
+                })
+                .with_on_page_load_handler(move |event, url: String| match event {
+                    PageLoadEvent::Started => send(WebEvent::Address(url)),
+                    PageLoadEvent::Finished => {
+                        settled.store(true, Ordering::Relaxed);
+                        send(WebEvent::Loaded(url));
+                    }
+                })
+                .with_background_color((255, 255, 255, 255))
+                .with_url(url)
+                .build_as_child(window)
+        }
+
+        pub fn open_web(&mut self, handle: &str, url: &str, follow_here: bool) {
+            match self.web.get(handle) {
+                Some(page) => page.follow.store(follow_here, Ordering::Relaxed),
+                None => {
+                    let page = WebPage {
+                        url: url.to_string(),
+                        follow: Arc::new(AtomicBool::new(follow_here)),
+                        settled: Arc::new(AtomicBool::new(false)),
+                    };
+                    self.web.insert(handle.to_string(), page);
+                }
+            }
+        }
+
+        pub fn is_web(&self, handle: &str) -> bool {
+            self.web.contains_key(handle)
+        }
+
+        pub fn web_load(&mut self, handle: &str, url: &str) {
+            if !crate::web_card::allowed(url) {
+                return;
+            }
+            let Some(page) = self.web.get_mut(handle) else { return };
+            page.url = url.to_string();
+            page.settled.store(false, Ordering::Relaxed);
+            if let Some(view) = self.views.get(handle) {
+                let _ = view.web.load_url(url);
+            }
+        }
+
+        pub fn web_go(&mut self, handle: &str, go: WebGo) {
+            let (Some(page), Some(view)) = (self.web.get(handle), self.views.get(handle)) else { return };
+            page.settled.store(false, Ordering::Relaxed);
+            let _ = match go {
+                WebGo::Back => view.web.go_back(),
+                WebGo::Forward => view.web.go_forward(),
+                WebGo::Reload => view.web.reload(),
+            };
+        }
+
+        pub fn take_web(&mut self) -> Vec<(String, WebEvent)> {
+            let mut out = Vec::new();
+            while let Ok((handle, event)) = self.web_rx.try_recv() {
+                if let (Some(page), WebEvent::Loaded(url)) = (self.web.get_mut(&handle), &event) {
+                    page.url = url.clone();
+                }
+                out.push((handle, event));
+            }
+            out
+        }
+
+        pub fn capture(&self, handle: &str) -> Option<egui::ColorImage> {
+            let view = self
+                .views
+                .get(handle)
+                .filter(|view| self.web.contains_key(handle) && view.holes.is_empty() && !view.veiled)?;
+            let picture = picture_of(view.web.hwnd().0)?;
+            (!crate::web_card::blank(&picture)).then_some(picture)
+        }
+
         pub fn set_follow(&mut self, follow: bool) {
             self.follow = follow;
             let script = format!("window.__codeCanvasFollow && window.__codeCanvasFollow({follow})");
-            for view in self.views.values() {
+            for (_, view) in self.views.iter().filter(|(handle, _)| !self.web.contains_key(*handle)) {
                 let _ = view.web.evaluate_script(&script);
             }
         }
 
         pub fn retheme(&mut self) {
             let revision = canvas_render::theme::revision();
-            if self.views.values().all(|v| v.theme == revision) {
+            if self.views.iter().all(|(handle, v)| v.theme == revision || self.web.contains_key(handle)) {
                 return;
             }
             let script = format!("window.__codeCanvasTheme && window.__codeCanvasTheme({})", theme_json());
-            for view in self.views.values_mut().filter(|v| v.ready && v.theme != revision) {
+            let web = &self.web;
+            let due = |(handle, v): &(&String, &mut View)| v.ready && v.theme != revision && !web.contains_key(*handle);
+            for (_, view) in self.views.iter_mut().filter(due) {
                 view.theme = revision;
                 let _ = view.web.evaluate_script(&script);
             }
@@ -798,7 +1128,12 @@ mod platform {
                     }
                 } else if let Some(url) = v.get("navigate").and_then(Value::as_str) {
                     if opens_links(&handle) {
-                        self.links.push(url.to_string());
+                        self.links.push(Link { url: url.to_string(), outside: false });
+                    }
+                } else if let Some(url) = v.get("outside").and_then(Value::as_str) {
+                    let web = url.starts_with("https://") || url.starts_with("http://");
+                    if opens_links(&handle) && web {
+                        self.links.push(Link { url: url.to_string(), outside: true });
                     }
                 } else if let Some(w) = v.get("wheel") {
                     let number = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0) as f32;
@@ -843,7 +1178,7 @@ mod platform {
             std::mem::take(&mut self.notes)
         }
 
-        pub fn take_links(&mut self) -> Vec<String> {
+        pub fn take_links(&mut self) -> Vec<Link> {
             std::mem::take(&mut self.links)
         }
 
@@ -890,7 +1225,7 @@ mod platform {
     use canvas_core::Rect;
     use serde_json::Value;
 
-    use super::{PageKey, PageMessage, PageNote, PageWheel};
+    use super::{Link, PageKey, PageMessage, PageNote, PageWheel, WebEvent, WebGo};
 
     pub struct WebViews;
 
@@ -925,8 +1260,20 @@ mod platform {
         pub fn take_notes(&mut self) -> Vec<(String, PageNote)> {
             Vec::new()
         }
-        pub fn take_links(&mut self) -> Vec<String> {
+        pub fn take_links(&mut self) -> Vec<Link> {
             Vec::new()
+        }
+        pub fn open_web(&mut self, _handle: &str, _url: &str, _follow_here: bool) {}
+        pub fn is_web(&self, _handle: &str) -> bool {
+            false
+        }
+        pub fn web_load(&mut self, _handle: &str, _url: &str) {}
+        pub fn web_go(&mut self, _handle: &str, _go: WebGo) {}
+        pub fn take_web(&mut self) -> Vec<(String, WebEvent)> {
+            Vec::new()
+        }
+        pub fn capture(&self, _handle: &str) -> Option<egui::ColorImage> {
+            None
         }
         pub fn focus_app(&self) {}
         pub fn focus_page(&self) {}
@@ -956,5 +1303,16 @@ mod tests {
         assert!(!own_page("https://ccres.localhost.evil.example/view/w1", "w1"));
         assert!(!own_page("http://ccres.localhost/view/w1", "w1"));
         assert!(!own_page("", "w1"));
+    }
+
+    #[test]
+    fn a_web_page_card_loads_only_the_web_and_sends_links_to_new_cards() {
+        assert_eq!(web_way("https://docs.rs", false, false), Way::Load, "the first page and its redirects");
+        assert_eq!(web_way("https://docs.rs/x", true, false), Way::Child, "a link once the page is loaded");
+        assert_eq!(web_way("https://docs.rs/x", true, true), Way::Load, "follow here");
+        assert_eq!(web_way("about:blank", true, true), Way::Load);
+        for refused in ["file:///C:/x", "ccres://localhost/view/x", "javascript:x"] {
+            assert_eq!(web_way(refused, false, true), Way::Refuse, "{refused}");
+        }
     }
 }
