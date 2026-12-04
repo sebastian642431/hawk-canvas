@@ -56,6 +56,7 @@ mod ui;
 mod update;
 mod versions;
 mod watch;
+mod web_card;
 mod webview;
 mod window_place;
 

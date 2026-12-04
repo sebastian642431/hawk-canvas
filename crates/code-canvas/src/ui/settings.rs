@@ -203,6 +203,16 @@ const TRAILS: (&str, &str) = (
     "Its last places, faint in its colour and joined by a dotted line: a ring where it read, a dot where it edited. They fade out in ten minutes. Point at one to see what it did there.",
 );
 
+const WEB_FOLLOW: (&str, &str) = (
+    "Follow links in the same card",
+    "Off, a link clicked in a web page opens a new card to the right of it, joined by a curve, so the way you read stays on the canvas. On, new pages follow links where they are. Each card has its own pin to change this.",
+);
+
+const WEB_TWO: (&str, &str) = (
+    "Keep two web pages live",
+    "Only the page nearest the middle of the canvas runs; the others show the picture taken when they stopped. On, the two nearest run, which uses more memory.",
+);
+
 const GRAMMARS: (&str, &str) = (
     "Colour every language with its extension's grammar",
     "A language Hawk Canvas does not know is always coloured by the grammar its extension brings. On, so are the ones it knows (Rust, TypeScript, Python…), when an extension brings a grammar for them.",
@@ -504,6 +514,14 @@ fn general(ui: &mut egui::Ui, st: &mut UiState, f: &str, actions: &mut Vec<Actio
             ui.add(field);
             ui.add_space(2.0);
             note(ui, "A name or an address, and the port (7878 when none is written). Sharing directly, on the same network or through a VPN, keeps working as before when this is off.");
+        });
+    }
+    if hit(f, &["Web pages", "web", "link", WEB_FOLLOW.0, WEB_FOLLOW.1, WEB_TWO.0, WEB_TWO.1]) {
+        section(ui, crate::codicons::glyph("globe").unwrap_or(icons::NETWORK), "Web pages on the canvas");
+        well(ui, |ui| {
+            option(ui, "", &mut next.web_follow_here, WEB_FOLLOW);
+            option(ui, "", &mut next.web_two_live, WEB_TWO);
+            note(ui, "Web pages keep their own cookies and storage, apart from extensions. They cannot download, ask for the camera, the microphone or your location, or open windows. Ctrl+click a link in a Markdown preview to open it in your browser instead.");
         });
     }
     let never = ["Folders never read", "Files never read", "skip", "ignore", "node_modules"];

@@ -39,6 +39,7 @@ mod tabs;
 mod term_steps;
 mod trust;
 mod version_hints;
+mod web;
 
 struct Gfx {
     renderer: Renderer,
@@ -326,6 +327,7 @@ pub struct App {
     github: github_sync::GitHub,
     peeking: bool,
     still: Still,
+    web: web::WebState,
     commit_from: Option<Place>,
     sharing: sharing::Sharing,
     workspace: Vec<session::Known>,
@@ -502,6 +504,7 @@ impl App {
             github: Default::default(),
             peeking: false,
             still: Default::default(),
+            web: Default::default(),
             commit_from: None,
             sharing: Default::default(),
             workspace: saved.workspace.clone(),
@@ -1698,6 +1701,9 @@ impl App {
 
     fn card_menu(&mut self, point: [f32; 2]) {
         self.ui.card_menu = None;
+        if self.web_menu(point) {
+            return;
+        }
         let scale = self.scale();
         let bare = |me: &mut App| {
             me.ui.card_menu = Some(ui::CardMenu {
@@ -2662,6 +2668,7 @@ impl App {
                     None => self.ext.notice(ext::Level::Warn, "Source Control", "That folder is not open any more."),
                 }
             }
+            (ui::Asked::WebAddress { card, name }, ui::Answer::Yes) => self.web_address(card, &name),
             (ui::Asked::GitNamed { folder, what, name }, ui::Answer::Yes) => {
                 let Some(op) = what.op(&name) else { return };
                 match self.pages.iter().position(|page| page.root == folder) {
@@ -3158,7 +3165,11 @@ impl App {
         }
     }
 
-    fn follow_link(&mut self, url: &str) {
+    fn follow_link(&mut self, link: crate::webview::Link) {
+        let url = link.url.as_str();
+        if !link.outside && crate::web_card::allowed(url) && url != "about:blank" && self.open_web_card(url) {
+            return;
+        }
         match crate::media::file_of(url) {
             Some(file) => {
                 if !self.open_preview(&file) {
@@ -3774,6 +3785,9 @@ impl App {
 
     fn on_canvas_click(&mut self, pos: [f32; 2]) {
         self.completion = None;
+        if self.web_click(pos) {
+            return;
+        }
         let vp = self.viewport();
         let mut unmarked = false;
         for page in &mut self.pages {
@@ -4123,6 +4137,7 @@ impl App {
                 self.show_folder(i);
             }
             Action::Tabs(op) => self.tab_op(op),
+            Action::Web(op) => self.web_op(op),
             Action::CloseTab(i) => self.close_folder(i, false),
             Action::OpenFolder => self.pick_folder(),
             Action::OpenRecent(path) => self.open_recent(path),
@@ -4850,11 +4865,12 @@ impl App {
             Step::Lens(arg) => self.script_lens(&arg),
             Step::Versions(arg) => self.script_versions(&arg),
             Step::Tree(arg) => self.script_tree(&arg),
+            Step::Web(arg) => self.script_web(&arg),
             Step::Answer(choice) => {
                 let asked = self.ui.ask.as_ref().and_then(|ask| {
                     let said = ask.choices.iter().find(|(label, ..)| label.eq_ignore_ascii_case(&choice))?;
                     let mut about = ask.about.clone();
-                    if let ui::Asked::GitNamed { name, .. } = &mut about {
+                    if let ui::Asked::GitNamed { name, .. } | ui::Asked::WebAddress { name, .. } = &mut about {
                         *name = ask.typed.clone();
                     }
                     Some((about, said.2))
@@ -5892,9 +5908,10 @@ impl App {
             self.cursor = at;
             self.wheel(moved, at, wheel.ctrl, wheel.shift);
         }
-        for url in self.webviews.take_links() {
-            self.follow_link(&url);
+        for link in self.webviews.take_links() {
+            self.follow_link(link);
         }
+        self.web_events();
         self.poll_updates();
         for id in std::mem::take(&mut self.versions_due) {
             self.read_dependencies(id);
@@ -6359,6 +6376,7 @@ impl App {
         self.place_pictures();
         self.place_card_button();
         self.place_doodles();
+        self.place_web();
         let asked = self.ui.ask.as_ref().and_then(|ask| ask.preview.clone());
         self.ui.ask_picture = match &asked {
             Some(ui::Preview::Picture(file)) => self.pictures.get(file),
@@ -6465,6 +6483,7 @@ impl App {
             places.extend(player.map(|at| (crate::media::PLAYER.to_string(), at, None)));
             let peek = self.ui.ask_page.filter(|_| self.peeking);
             places.extend(peek.map(|at| (crate::media::PEEK.to_string(), scaled(&at), None)));
+            places.extend(self.web_places().into_iter().map(|(handle, at)| (handle, at, None)));
             let (area, far) = (self.canvas, 1.0e6);
             let beyond = [
                 Rect::new(area.x - far, -far, far, 2.0 * far),
@@ -6477,7 +6496,7 @@ impl App {
                 .map(|(handle, at, place)| {
                     let covers = ui::covers_of(&self.ui.covers, &self.ui.card_places, *place);
                     let mut covers: Vec<Rect> = covers.iter().map(scaled).collect();
-                    if handle == crate::media::PLAYER {
+                    if handle == crate::media::PLAYER || crate::web_card::of_handle(handle).is_some() {
                         covers.extend(beyond);
                     } else if handle == crate::media::PEEK {
                         covers.clear();

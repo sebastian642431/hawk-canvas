@@ -2703,6 +2703,7 @@ keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" 
 | `remove` | `remove <path>` | Delete a file behind the app's back. |
 | `renamed` | `renamed <path> <new path>` | Rename (or move) a file behind the app's back. |
 | `count` | `count` | Logs "script: N files on the canvas, M cards", then whether the layout, the symbol index and the dependencies are what building them again gives ("script: not what building again gives: …" with what differs). |
+| `web` | `web open <url>`, `web report`, `web click <css>`, `web focus <id>`, `web follow on\|off`, `web fit\|tidy\|close-branch\|close-children` | Web page cards of the folder in front. `open` opens one in the middle of the canvas (logs "script: web open done\|refused"). `report` logs a line per card: "script: web card N of folder I parent None\|Some(P) live\|picture snapshot saved\|none follow true\|false url U title \"T\"". `click` clicks the first element a CSS selector finds in the live page of the card in focus (no `;` in it). `focus` puts a card in focus; `follow` sets its "Follow links here"; the rest are the trail tools on it. |
 | `page` | `page <javascript>` | Run a line of script in the webview on screen: a click on something of an extension's page without the mouse. No `;` in it: that ends the step. |
 | `git` | `git stage [path]`, `git unstage [path]`, `git discard [path]`, `git commit <message>` | Source control. Discarding asks first. |
 | `install` | `install <publisher.name>` | Install an extension from Open VSX. |
@@ -4552,3 +4553,57 @@ A project `.npmrc` line whose value cannot be used (a `${VAR}` it is not allowed
 - **Quit** no longer asks about unsaved files: `confirm_exit` writes every backup and lets the app close (`Asked::Exit` is gone). The next start offers `Asked::Restore` (Restore / Discard / Later) once per folder, when the folder is read and no other question is on screen. A backup whose text equals the file is deleted; one for a file that no longer exists, or a folder that is not open, is left alone. Restore opens the editor, `become_text`, and the file is dirty again; nothing is written to the file until the user saves.
 - **External change** with unsaved edits: when the text of the other program cannot be merged (`Editor::take_in` returns `None`: the line ranges changed by the other program and by the unsaved edits, both against the text on disk, intersect (`TextOp::same_lines_as`; an insertion at a line boundary touches the line it starts, neighbouring lines do not intersect and still merge quietly), or the disk text is not valid UTF-8, which is then read lossily for Compare), `Asked::DiskChanged` offers Keep mine, Take disk (as "Take theirs" of the save-time question) and Compare. Compare brings the folder to the front and shows the file's diff card with the unsaved text against the text on disk (`Page::focus_compare`, turned into an old/new pair by sync_diff and dropped once the editor is no longer dirty); the file stays marked as changed under, so saving still asks before overwriting. `ui::Answer::Third` is the third button's answer.
 - Backups hold user code: they live only in the data folder and are deleted on save or discard.
+
+## Web page cards (W3-G)
+
+`web_card.rs` holds what a web page card is (`WebCard`, `WebCards`: the
+cards of a folder's canvas and their trail, saved in the session with the
+page), the pure rules (which cards are live, where a child goes, tidying a
+trail, which addresses load, the snapshot key) and the snapshot cache
+(`Snapshots`). `app/web.rs` runs them each frame; `ui/web_card.rs` paints the
+cards, the trail curves and the header buttons; `webview.rs` owns the
+WebView2 of a live card (handles `web-page:<page id>:<card id>`).
+
+- **Live or a picture.** At most one card is live (two with "Two live pages"
+  in Settings): the one in focus, else the one nearest the middle of the
+  canvas, whose page is at least `LIVE_CARD` big on screen. The live card's
+  WebView2 is placed like the media player: cut at the canvas edge and under
+  floating UI, hidden when off screen or too small. Every other card shows a
+  picture. A card that is not drawn costs nothing: no view, no texture, no
+  timer. Ten cards with none live leave the idle frames as they were.
+- **Pictures.** `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` into a DIB, 1.2 s
+  after a page finishes loading and again when the card stops being live, if
+  the whole page was on screen and nothing covered it. The page itself is never
+  asked (no IPC bridge, so not `ASK_STILL` as the other webviews do). Saved as
+  PNG in `<data dir>/web-snapshots/<FNV-1a of the address>.png`, read on a
+  thread when a card first shows, at most `KEPT_PICTURES` textures kept.
+  A blank (all one colour) capture is dropped.
+- **Sandbox.** Web cards share their own WebView2 user-data folder
+  (`<data dir>/web-pages`), apart from the extensions' webviews: no
+  `window.ipc`, no `ccres:` protocol, no extension scripts. Downloads and
+  permission requests (camera, microphone, location, notifications…) are
+  refused and logged; `alert`, `confirm`, `prompt`, `print` and the page's
+  context menu do nothing. Only `http`, `https` and `about:blank` load. Titles
+  and addresses are plain text, cut to `TITLE_CHARS` / `URL_CHARS`; an address
+  over 8 KiB is ignored.
+- **Links.** Once a page has loaded, a link it follows (or a `_blank` window)
+  opens a child card to the right of it, below the children it already has,
+  joined by a curve (`canvas_render::curve`); the page stays where it was.
+  "Follow links here" (per card, header pin or menu; the default for new cards
+  in Settings) lets the card navigate instead. Ctrl+click on a link of a page
+  opens the OS browser. An http(s) link in an extension's page or a markdown
+  preview opens a web card on the folder in front; Ctrl+click keeps the OS
+  browser.
+- **Trail tools** (right-click menu of a card and the palette, on the card in
+  focus): Fit trail, Tidy trail (children in a column to the right of their
+  parent, recursively), Close branch (the card and all below it), Close
+  children. There is no history panel.
+- **Other systems.** Without WebView2 (`cfg(not(windows))`) no card is ever
+  live: the card shows its last picture or its address, and the header's
+  "Open in the browser" opens the OS browser.
+- **Known limits.** The wheel over a live page scrolls the page, not the
+  canvas. A form that posts opens its address as a GET child card (the body is
+  lost). `beforeunload` prompts are not shown. No favicon is fetched (it would
+  be a request outside the sandboxed view); the header shows a globe. A card
+  that stops being live closes its view, so coming back reloads the page.
+
