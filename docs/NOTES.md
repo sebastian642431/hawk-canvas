@@ -4336,3 +4336,9 @@ user's screen. Production spawns of console programs already set the flag.
 - An activation that does not finish in 10 s is marked failed and the queue goes on.
 - `ccres` is an asynchronous protocol served from a worker thread; files over 256 MB are refused (413). Node tests: `node --test crates/code-canvas/exthost`.
 
+
+## The dynamic scene key includes whether a file has its text
+The off-thread reader (offload.rs) hands a file its text without changing its serial, and a
+cold file draws blank tokens without touching the token cache revision. The dynamic
+geometry key therefore hashes `has_text()` per visible file; without it, a card drawn blank
+before its text arrived kept its blank geometry until something else moved.
