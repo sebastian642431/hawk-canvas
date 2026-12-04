@@ -111,6 +111,7 @@ pub struct TokenCache {
     painted: HashMap<u32, Arc<Painted>>,
     painter: Option<Painter>,
     asked: HashSet<u32>,
+    revision: u64,
 }
 
 impl Default for TokenCache {
@@ -129,7 +130,12 @@ impl TokenCache {
             painted: HashMap::new(),
             painter: None,
             asked: HashSet::new(),
+            revision: 0,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn begin_frame(&mut self) {
@@ -141,6 +147,7 @@ impl TokenCache {
             let cut = ages[self.map.len() - self.max_chunks * 3 / 4];
             let frame = self.frame;
             self.map.retain(|_, e| e.last_used >= cut || e.last_used + 2 >= frame);
+            self.revision += 1;
         }
         if self.frame.is_multiple_of(256) && self.painted.values().map(|p| p.lines.len()).sum::<usize>() > PAINTED_LINES
         {
@@ -166,11 +173,13 @@ impl TokenCache {
         e.last_used = frame;
         if made {
             self.tokenized_this_frame += 1;
+            self.revision += 1;
         }
         &e.tokens
     }
 
     pub fn set_painter(&mut self, painter: Option<Painter>) {
+        self.revision += 1;
         self.painter = painter;
         self.painted.clear();
         self.asked.clear();
@@ -182,6 +191,7 @@ impl TokenCache {
     }
 
     pub fn paint(&mut self, file_index: usize, painted: Arc<Painted>) -> Vec<u32> {
+        self.revision += 1;
         let file = file_index as u32;
         let covered = |p: &Painted| match p.lines.len() >= p.total {
             true => p.total.div_ceil(CHUNK_LINES),
@@ -201,11 +211,13 @@ impl TokenCache {
     }
 
     pub fn reset(&mut self) {
+        self.revision += 1;
         self.map.clear();
         self.asked.clear();
     }
 
     pub fn forget_file(&mut self, file_index: usize) {
+        self.revision += 1;
         self.map.retain(|&(file, _), _| file != file_index as u32);
         self.asked.remove(&(file_index as u32));
     }
@@ -219,6 +231,7 @@ impl TokenCache {
     }
 
     pub fn clear(&mut self) {
+        self.revision += 1;
         self.map.clear();
     }
 }

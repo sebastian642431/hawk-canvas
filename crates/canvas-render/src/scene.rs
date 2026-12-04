@@ -94,6 +94,8 @@ pub struct SceneGpu {
     pub(crate) frame_ranges: Vec<Range<u32>>,
     pub(crate) code_ranges: Vec<Range<u32>>,
     scratch: Vec<CodeInstance>,
+    dynamic_key: Option<u64>,
+    generation: u64,
     pub frame_count: u32,
     pub block_count: u32,
 }
@@ -350,6 +352,8 @@ impl SceneGpu {
             frame_ranges: Vec::new(),
             code_ranges: Vec::new(),
             scratch: Vec::new(),
+            dynamic_key: None,
+            generation: 0,
         }
     }
 
@@ -417,6 +421,7 @@ impl SceneGpu {
         layout: &Layout,
         file: usize,
     ) {
+        self.generation += 1;
         let Some(&node) = layout.file_node.get(file) else { return };
         if node == NONE {
             return;
@@ -451,6 +456,7 @@ impl SceneGpu {
         file: usize,
         made: bool,
     ) {
+        self.generation += 1;
         match made {
             true => {
                 let slot = self.free.pop().unwrap_or(self.origins.len() as u32);
@@ -514,6 +520,14 @@ impl SceneGpu {
                 self.code_ranges.iter().map(|r| r.end - r.start).sum()
             }
             Lod::Lines | Lod::Tokens => {
+                let key = dynamic_key(repo, layout, tokens, view, lod, &self.slots, self.generation);
+                if self.dynamic_key == Some(key) {
+                    if self.dynamic_len > 0 {
+                        self.code_ranges.push(0..self.dynamic_len);
+                    }
+                    return self.dynamic_len;
+                }
+                self.dynamic_key = Some(key);
                 self.scratch.clear();
                 generate_dynamic(
                     repo,
@@ -534,6 +548,47 @@ impl SceneGpu {
             }
         }
     }
+}
+
+fn dynamic_key(
+    repo: &Repo,
+    layout: &Layout,
+    tokens: &TokenCache,
+    view: &Rect,
+    lod: Lod,
+    slots: &[u32],
+    generation: u64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let rect = |r: &Rect, h: &mut std::collections::hash_map::DefaultHasher| {
+        [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(h);
+    };
+    rect(view, &mut h);
+    (lod as u8, theme::revision(), generation, tokens.revision(), layout.nodes.len()).hash(&mut h);
+    let mut i = 0;
+    while i < layout.nodes.len() {
+        let n = &layout.nodes[i];
+        let mut r = n.rect;
+        if !n.is_dir() {
+            r.y -= FILE_LABEL_H;
+            r.h += FILE_LABEL_H;
+        }
+        if !r.intersects(view) {
+            i = n.subtree_end as usize;
+            continue;
+        }
+        i += 1;
+        if let NodeKind::File(fi) = n.kind {
+            let f = &repo.files[fi];
+            (fi, slots[fi], f.serial(), n.wrap.is_some()).hash(&mut h);
+            rect(&n.rect, &mut h);
+            for (_, lines) in n.visible_lines(view, f.line_count()) {
+                (lines.start, lines.end).hash(&mut h);
+            }
+        }
+    }
+    h.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -679,6 +734,39 @@ mod tests {
     use canvas_core::LayoutFilter;
 
     use super::*;
+
+    #[test]
+    fn dynamic_key_changes_with_every_input_and_is_stable_otherwise() {
+        let dir = std::env::temp_dir().join(format!("hawk-dynamic-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "let value = 1;
+"
+            .repeat(40),
+        )
+        .unwrap();
+        let repo = scan(&dir, &ScanOptions::default(), None);
+        let layout = Layout::build(&repo);
+        let slots: Vec<_> = (0..repo.files.len() as u32).collect();
+        let view = layout.nodes[0].rect;
+        let mut tokens = TokenCache::default();
+        let key = |tokens: &TokenCache, view: &Rect, lod, generation| {
+            dynamic_key(&repo, &layout, tokens, view, lod, &slots, generation)
+        };
+        let base = key(&tokens, &view, Lod::Lines, 0);
+        assert_eq!(base, key(&tokens, &view, Lod::Lines, 0));
+        assert_ne!(base, key(&tokens, &view, Lod::Tokens, 0));
+        assert_ne!(base, key(&tokens, &view, Lod::Lines, 1));
+        let moved = Rect::new(view.x + 1.0, view.y, view.w, view.h);
+        assert_ne!(base, key(&tokens, &moved, Lod::Lines, 0));
+        tokens.reset();
+        assert_ne!(base, key(&tokens, &view, Lod::Lines, 0));
+        let after_reset = key(&tokens, &view, Lod::Lines, 0);
+        tokens.chunk(0, &repo.files[0], 0);
+        assert_ne!(after_reset, key(&tokens, &view, Lod::Lines, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn dynamic_generation_stops_before_later_files_and_chunks() {

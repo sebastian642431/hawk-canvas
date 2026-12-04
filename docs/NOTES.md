@@ -4087,3 +4087,47 @@ Verifier: run workspace fmt/clippy/tests, canvas/search/edit QA (especially spli
 and compare update_bench plus whole-repository zoom-out frame costs before/after.
 Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
 culling only after coordinating the extra caller/culling regions with the owner.
+
+## W2-E: text shaping and long-line indexing (partial implementation handoff)
+
+Confirmed cl-render#8/#17, cx-render#14/#15/#16 and cx-editor#7 against this
+worktree. The atlas-trim and cache-aging portions of cl-render#14/#17 were
+already fixed by W1-F: maintenance runs every 60 window frames in end_frame.
+
+- Text shaping now shares the existing shaped-count allowance across prepare
+  calls and overlay measurement until end_frame resets it. Code, number buffers,
+  and labels all consume the same 12-operation allowance on cache misses.
+  Hits consume nothing. Deferred work sets pending; missing token input alone
+  does not request an endless redraw. Deferred label measurement temporarily
+  estimates width as character count times font size; exact cached metrics
+  replace it once shaped. Empty vertical clips and empty code horizontal clips
+  are rejected before code shaping, preserving a separately visible gutter.
+- File-tab lines longer than 4096 bytes use character-to-byte checkpoints every
+  256 Unicode scalar values and cache their total character count. SourceFile's
+  existing unique serial invalidates the index after replacement. The egui
+  cache retains at most 256 long rows from the current file revision; changing
+  files/revisions or reaching that cap discards previous indices. A retained
+  slice decodes at most 255 prefix characters plus the requested output. The
+  first index construction for a line/revision still scans the whole line.
+- Tests added: shared shaping allowance and reset; indexed/slow slice equality
+  for ASCII, multibyte, empty, checkpoint, and beyond-end cases; index reuse,
+  revision invalidation, and row-cache cap.
+
+Dynamic geometry (cl-render#8/cx-render#15) is now cached in SceneGpu: prepare
+hashes the view rect, LOD, theme revision, a generation counter bumped by
+blocks_changed/relaid (and so card_changed), TokenCache::revision (new, bumped by
+paint, set_painter, reset, forget_file, clear, eviction and every chunk made),
+and, for each visible file, its index, slot, serial, rect, wrap presence and
+visible line ranges. An unchanged key skips generation and the buffer write. A
+frame that makes new chunks bumps the revision, so the next frame regenerates once
+more and then settles. The key uses the exact camera, not a quantised one.
+
+Still outstanding: glyphon prepare reuse (cl-render#17) and renderer pane/canvas
+culling (cx-render#14) need call-site edits in canvas-render/src/lib.rs, outside
+W2-E's regions; update_bench steady-frame case not added. No timing measured.
+
+Verifier: run canvas/search/edit QA (cold split panes, deferred label placement,
+line numbers, pending draining to idle, theme switch, grammar paint, file edits
+while zoomed at Lines LOD). The shaped-count field is cumulative within a window
+frame, so a caller summing per-pane snapshots will overcount. Benchmark 10 KB/1 MB/
+10 MB long lines at the start and far right, then edit and switch files.
