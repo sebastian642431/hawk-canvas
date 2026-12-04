@@ -37,6 +37,7 @@ mod overlay;
 mod page;
 mod paths;
 mod pictures;
+mod plan;
 mod plist;
 mod prefs;
 mod rails;
