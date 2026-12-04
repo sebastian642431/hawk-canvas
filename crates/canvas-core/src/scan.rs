@@ -73,6 +73,86 @@ pub fn loaded_text_bytes() -> usize {
     LOADED_BYTES.load(Ordering::Relaxed)
 }
 
+pub struct Text(Loaded);
+
+impl Text {
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WarmJob {
+    pub index: usize,
+    pub serial: u64,
+    pub path: PathBuf,
+    pub lines: u32,
+    pub bytes: u64,
+}
+
+impl WarmJob {
+    pub fn read(&self) -> Text {
+        Text(read_loaded(Some(&self.path), self.lines))
+    }
+}
+
+fn read_loaded(path: Option<&Path>, lines: u32) -> Loaded {
+    let raw = path.and_then(|path| std::fs::read(path).ok());
+    let (text, line_starts, _) = normalise(&String::from_utf8_lossy(&raw.unwrap_or_default()));
+    Loaded::new(text, line_starts).with_lines(lines as usize)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Held {
+    pub used: u32,
+    pub index: u32,
+    pub bytes: usize,
+    pub serial: u64,
+}
+
+pub fn pick_victims(mut held: Vec<Held>, keep: usize) -> Vec<Held> {
+    let mut total: usize = held.iter().map(|h| h.bytes).sum();
+    if total <= keep {
+        return Vec::new();
+    }
+    held.sort_unstable();
+    let mut going = 0;
+    for h in &held {
+        if total <= keep / 4 * 3 {
+            break;
+        }
+        total -= h.bytes;
+        going += 1;
+    }
+    held.truncate(going);
+    held
+}
+
+pub struct Gone {
+    index: u32,
+    serial: u64,
+    filters: bool,
+    text: Loaded,
+}
+
+pub struct Filters {
+    index: u32,
+    serial: u64,
+    idents: Box<[u64]>,
+    threes: Box<[u64]>,
+}
+
+impl Gone {
+    pub fn bytes(&self) -> usize {
+        self.text.bytes()
+    }
+
+    pub fn finish(self) -> Option<Filters> {
+        let Gone { index, serial, filters, text } = self;
+        filters.then(|| Filters { index, serial, idents: ident_filter(&text.text), threes: three_filter(&text.text) })
+    }
+}
+
 impl Loaded {
     fn new(text: String, line_starts: Vec<u32>) -> Loaded {
         let loaded = Loaded { text, line_starts };
@@ -168,14 +248,13 @@ pub(crate) fn ident_filter(text: &str) -> Box<[u64]> {
 
 impl SourceFile {
     fn loaded(&self) -> &Loaded {
-        self.used.store(CLOCK.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.touch();
         self.loaded.get_or_init(|| self.read())
     }
 
     fn read(&self) -> Loaded {
-        let raw = self.root.as_ref().and_then(|root| std::fs::read(root.join(&self.rel_path)).ok());
-        let (text, line_starts, _) = normalise(&String::from_utf8_lossy(&raw.unwrap_or_default()));
-        Loaded::new(text, line_starts).with_lines(self.lines as usize)
+        let path = self.root.as_ref().map(|root| root.join(&self.rel_path));
+        read_loaded(path.as_deref(), self.lines)
     }
 
     pub fn text(&self) -> &str {
@@ -188,6 +267,10 @@ impl SourceFile {
 
     pub fn has_text(&self) -> bool {
         self.loaded.get().is_some()
+    }
+
+    pub fn touch(&self) {
+        self.used.store(CLOCK.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     pub fn peek<R>(&self, look: impl FnOnce(&str, &[u32]) -> R) -> R {
@@ -252,6 +335,12 @@ impl SourceFile {
             }
             _ => 0,
         }
+    }
+
+    fn give_up_text(&mut self, index: usize) -> Option<Gone> {
+        self.root.as_ref()?;
+        let text = self.loaded.take()?;
+        Some(Gone { index: index as u32, serial: self.serial, filters: self.idents.is_empty(), text })
     }
 
     pub fn serial(&self) -> u64 {
@@ -402,34 +491,68 @@ impl Repo {
         });
     }
 
-    pub fn warm(&self, from: usize, count: usize) -> usize {
-        let end = (from + count).min(self.files.len());
-        self.files[from..end].par_iter().filter(|f| f.root.is_some() && !f.has_text()).for_each(|f| {
-            f.loaded.get_or_init(|| f.read());
+    pub fn warm_job(&self, index: usize) -> Option<WarmJob> {
+        let f = self.files.get(index)?;
+        let root = f.root.as_ref().filter(|_| !f.has_text())?;
+        Some(WarmJob { index, serial: f.serial, path: root.join(&f.rel_path), lines: f.lines, bytes: f.stamp.0 })
+    }
+
+    pub fn warm_plan(&self, from: usize, look: usize, count: usize) -> (usize, Vec<WarmJob>) {
+        let mut jobs = Vec::new();
+        let end = (from + look).min(self.files.len());
+        for index in from..end {
+            if jobs.len() >= count {
+                return (index, jobs);
+            }
+            jobs.extend(self.warm_job(index));
+        }
+        (end, jobs)
+    }
+
+    pub fn put_text(&self, index: usize, serial: u64, text: Text) -> bool {
+        let Some(f) = self.files.get(index).filter(|f| f.serial == serial && f.root.is_some()) else { return false };
+        if f.lines as usize != text.0.line_starts.len() {
+            return false;
+        }
+        f.touch();
+        f.loaded.set(text.0).is_ok()
+    }
+
+    pub fn held_text(&self) -> Vec<Held> {
+        CLOCK.fetch_add(1, Ordering::Relaxed);
+        let held = self.files.iter().enumerate().filter_map(|(index, f)| {
+            let loaded = f.loaded.get().filter(|_| f.root.is_some())?;
+            let used = f.used.load(Ordering::Relaxed);
+            Some(Held { used, index: index as u32, bytes: loaded.bytes(), serial: f.serial })
         });
-        end
+        held.collect()
+    }
+
+    pub fn give_up_text(&mut self, victims: &[Held]) -> Vec<Gone> {
+        let mut gone = Vec::with_capacity(victims.len());
+        for v in victims {
+            let Some(f) = self.files.get_mut(v.index as usize) else { continue };
+            if f.serial == v.serial && f.used.load(Ordering::Relaxed) == v.used {
+                gone.extend(f.give_up_text(v.index as usize));
+            }
+        }
+        gone
+    }
+
+    pub fn set_filters(&mut self, filters: Filters) -> bool {
+        let Some(f) = self.files.get_mut(filters.index as usize) else { return false };
+        if f.serial != filters.serial || !f.idents.is_empty() {
+            return false;
+        }
+        (f.idents, f.threes) = (filters.idents, filters.threes);
+        true
     }
 
     pub fn trim_text(&mut self, keep: usize) -> usize {
-        let mut held: Vec<(u32, usize, usize)> = Vec::new();
-        for (index, f) in self.files.iter().enumerate() {
-            if let (Some(_), Some(loaded)) = (&f.root, f.loaded.get()) {
-                held.push((f.used.load(Ordering::Relaxed), index, loaded.bytes()));
-            }
-        }
-        let mut total: usize = held.iter().map(|(_, _, bytes)| bytes).sum();
-        CLOCK.fetch_add(1, Ordering::Relaxed);
-        if total <= keep {
-            return 0;
-        }
-        held.sort_unstable();
+        let victims = pick_victims(self.held_text(), keep);
         let mut going = vec![false; self.files.len()];
-        for (_, index, bytes) in held {
-            if total <= keep / 4 * 3 {
-                break;
-            }
-            total -= bytes;
-            going[index] = true;
+        for v in &victims {
+            going[v.index as usize] = true;
         }
         let let_go = |(index, file): (usize, &mut SourceFile)| if going[index] { file.forget_text() } else { 0 };
         self.files.par_iter_mut().enumerate().map(let_go).sum()
@@ -1001,5 +1124,53 @@ mod tests {
         repo.replace_source(at, "only this\nand this", &ScanOptions::default());
         assert_eq!(repo.trim_text(0), repo.trim_text(0), "nothing left to let go");
         assert_eq!(repo.files[at].line(1), "and this", "text given by hand is all there is: it stays");
+    }
+
+    #[test]
+    fn text_is_read_and_let_go_away_from_the_repo() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut repo = scan(root, &ScanOptions::default(), None);
+        let at = repo.file_index("src/scan.rs").unwrap();
+        let text = repo.files[at].text().to_string();
+        assert!(repo.warm_job(at).is_none(), "text at hand needs no reading");
+        repo.trim_text(0);
+        assert!(!repo.files[at].has_text());
+
+        let (next, jobs) = repo.warm_plan(0, repo.files.len(), 2);
+        assert_eq!(jobs.len(), 2);
+        assert!(next <= repo.files.len() && jobs.iter().all(|job| job.index < next));
+        let job = repo.warm_job(at).unwrap();
+        let read = job.read();
+        assert!(read.bytes() >= text.len());
+        assert!(!repo.put_text(at, job.serial + 1, job.read()), "an answer for another version is dropped");
+        assert!(repo.put_text(at, job.serial, read));
+        assert!(repo.files[at].has_text());
+        assert_eq!(repo.files[at].text(), text);
+
+        let held = repo.held_text();
+        assert!(held.iter().any(|h| h.index as usize == at));
+        assert!(pick_victims(held.clone(), usize::MAX).is_empty());
+        let victims = pick_victims(held, 0);
+        let mine = victims.iter().copied().find(|h| h.index as usize == at).unwrap();
+        repo.files[at].used.store(mine.used + 1, Ordering::Relaxed);
+        assert!(repo.give_up_text(&[mine]).is_empty(), "text looked at since it was picked stays");
+        repo.files[at].used.store(mine.used, Ordering::Relaxed);
+        repo.files[at].idents = Box::default();
+        let gone = repo.give_up_text(&[mine]);
+        assert_eq!(gone.len(), 1);
+        assert!(!repo.files[at].has_text());
+        let filters = gone.into_iter().next().unwrap().finish().unwrap();
+        assert!(repo.set_filters(filters));
+        assert!(repo.files[at].may_contain("give_up_text"));
+        assert!(!repo.files[at].may_contain(&["never", "written", "anywhere"].join("_")));
+    }
+
+    #[test]
+    fn victims_are_the_least_recently_used_until_a_quarter_is_free() {
+        let held = |used, index| Held { used, index, bytes: 100, serial: 1 };
+        let all = vec![held(5, 0), held(1, 1), held(3, 2), held(2, 3)];
+        assert!(pick_victims(all.clone(), 400).is_empty());
+        let going: Vec<u32> = pick_victims(all, 399).iter().map(|h| h.index).collect();
+        assert_eq!(going, vec![1, 3], "down to three quarters of what may stay");
     }
 }

@@ -373,13 +373,20 @@ impl Renderer {
         if let Some(sc) = scene.as_mut() {
             stats.lod = Some(lod);
             sc.tokens.begin_frame();
+            sc.tokens.defer_cold = true;
             stats.code_instances = sc.gpu.prepare(device, queue, sc.repo, sc.layout, sc.tokens, &world_rect, lod);
             stats.frame_instances = sc.gpu.frame_ranges.iter().map(|r| r.end - r.start).sum();
             if lod == Lod::Text {
                 let (clip, layout) = (sc.clip, sc.layout);
+                let mut cold = Vec::new();
                 layout.visit_visible(&world_rect, |i, n| {
                     if let NodeKind::File(fi) = n.kind {
                         let f = &sc.repo.files[fi];
+                        if !f.has_text() {
+                            cold.push(fi);
+                            return true;
+                        }
+                        f.touch();
                         let o = n.code_origin();
                         let tl = view.to_screen([n.rect.x, n.rect.y]);
                         let br = view.to_screen([n.rect.right(), n.rect.bottom()]);
@@ -419,6 +426,9 @@ impl Renderer {
                     true
                 });
                 stats.text_files = code_texts.len() as u32;
+                for fi in cold {
+                    sc.tokens.want_text(fi);
+                }
             }
         }
 
@@ -438,7 +448,8 @@ impl Renderer {
         stats.chunks_shaped = self.text.chunks_shaped_last_frame as u32;
         stats.text_pending = self.text.pending;
         stats.cached_chunks = self.text.cached_chunks() as u32;
-        if let Some(sc) = scene.as_ref() {
+        if let Some(sc) = scene.as_mut() {
+            sc.tokens.defer_cold = false;
             stats.token_chunks = sc.tokens.len() as u32;
             stats.tokenized = sc.tokens.tokenized_this_frame as u32;
         }

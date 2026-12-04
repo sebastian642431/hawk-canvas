@@ -111,6 +111,9 @@ pub struct TokenCache {
     painted: HashMap<u32, Arc<Painted>>,
     painter: Option<Painter>,
     asked: HashSet<u32>,
+    pub defer_cold: bool,
+    cold: HashSet<u32>,
+    blank: Tokens,
 }
 
 impl Default for TokenCache {
@@ -129,6 +132,9 @@ impl TokenCache {
             painted: HashMap::new(),
             painter: None,
             asked: HashSet::new(),
+            defer_cold: false,
+            cold: HashSet::new(),
+            blank: Tokens { tokens: Vec::new(), line_start: vec![0; CHUNK_LINES + 1] },
         }
     }
 
@@ -150,10 +156,15 @@ impl TokenCache {
     }
 
     pub fn chunk(&mut self, file_index: usize, file: &SourceFile, chunk: usize) -> &Tokens {
+        let key = (file_index as u32, chunk as u32);
+        if self.defer_cold && !file.has_text() && !self.map.contains_key(&key) {
+            self.cold.insert(file_index as u32);
+            return &self.blank;
+        }
         let frame = self.frame;
         let mut made = false;
         let TokenCache { map, painted, painter, asked, .. } = self;
-        let e = map.entry((file_index as u32, chunk as u32)).or_insert_with(|| {
+        let e = map.entry(key).or_insert_with(|| {
             made = true;
             let wanted = painter.as_ref().is_some_and(|painter| painter(file));
             let painted = painted.get(&(file_index as u32)).filter(|p| wanted && p.serial == file.serial());
@@ -198,6 +209,16 @@ impl TokenCache {
         let mut asked: Vec<u32> = self.asked.drain().collect();
         asked.sort_unstable();
         asked
+    }
+
+    pub fn want_text(&mut self, file_index: usize) {
+        self.cold.insert(file_index as u32);
+    }
+
+    pub fn take_cold(&mut self) -> Vec<u32> {
+        let mut cold: Vec<u32> = self.cold.drain().collect();
+        cold.sort_unstable();
+        cold
     }
 
     pub fn reset(&mut self) {
@@ -310,5 +331,28 @@ mod tests {
         cache.paint(0, painted(file, vec![vec![piece(0, 5, TokenKind::Keyword)], vec![], vec![]]));
         assert_ne!(cache.chunk(0, file, 0).tokens[0].kind, TokenKind::Keyword);
         assert!(cache.take_asked().is_empty());
+    }
+
+    #[test]
+    fn drawing_never_reads_a_file_it_asks_for_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut repo = crate::scan::scan(root, &crate::ScanOptions::default(), None);
+        let at = repo.file_index("src/cache.rs").unwrap();
+        repo.trim_text(0);
+        let mut cache = TokenCache { defer_cold: true, ..Default::default() };
+        let blank = cache.chunk(at, &repo.files[at], 0);
+        assert!(blank.tokens.is_empty() && blank.lines() >= CHUNK_LINES.min(repo.files[at].line_count()));
+        assert!(!repo.files[at].has_text() && cache.is_empty(), "nothing read, nothing kept");
+        assert_eq!(cache.take_cold(), vec![at as u32]);
+        assert!(cache.take_cold().is_empty());
+
+        let job = repo.warm_job(at).unwrap();
+        assert!(repo.put_text(at, job.serial, job.read()));
+        assert!(!cache.chunk(at, &repo.files[at], 0).tokens.is_empty());
+        assert!(cache.take_cold().is_empty());
+
+        repo.trim_text(0);
+        cache.defer_cold = false;
+        assert!(!cache.chunk(at, &repo.files[at], 1).tokens.is_empty(), "other callers still read on demand");
     }
 }

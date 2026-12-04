@@ -520,9 +520,9 @@ Text on demand
   the index is patched after every save without reading a file, and what draws a
   symbol's name does not read its file. `Symbol::name_start` still points into the
   text: the relations compare it with token offsets.
-- `Repo::warm` reads the text of files that were taken from the store, a batch at
-  a time, while the app is idle (`App::poll_background`, only for folders whose
-  text fits the budget): a moment after opening, a folder is as it was when every
+- The app warms the text of files that were taken from the store while it is idle
+  (only for folders whose text fits the budget), on the "text reader" thread
+  (`offload.rs`): a moment after opening, a folder is as it was when every
   file was read at the scan. Until then a file changed from outside has no "text
   before" to compare with, and the canvas goes to its top instead of to the line.
 - `ScanOptions::cache` is where what the scan finds is kept (`store.rs`);
@@ -4087,3 +4087,28 @@ Verifier: run workspace fmt/clippy/tests, canvas/search/edit QA (especially spli
 and compare update_bench plus whole-repository zoom-out frame costs before/after.
 Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
 culling only after coordinating the extra caller/culling regions with the owner.
+
+## Text read and let go off the UI thread (W2-A)
+
+- `offload.rs` owns one "text reader" thread at below-normal priority. The UI thread only plans
+  (`Repo::warm_plan`, `Repo::warm_job`, `Repo::held_text`) and applies (`Repo::put_text`,
+  `Repo::give_up_text`, `Repo::set_filters`); reading, normalising, choosing what to let go
+  (`scan::pick_victims`), building the two filters and freeing the strings happen on the thread.
+- Each answer carries the file's `serial`: a file replaced in between (edit, reload, rescan) has a
+  new serial and the answer is dropped. Text is let go only if the file was not used since it was
+  picked (`used` unchanged).
+- `TextWork::step` spends at most 1 ms per loop turn applying answers and letting go; if work is
+  left it wakes the loop again instead of waiting for the 100 ms tick.
+- In flight: files on screen at most 512 (they go first), warming at most `Page::warm_batch` (256)
+  files and 64 MB by the sizes the store knows.
+- Drawing never reads a file. While the renderer runs, `TokenCache::defer_cold` makes `chunk` give
+  blank tokens (not kept) for a file without text and remember it; at the text level a file without
+  text is not shaped and only its card shows. `App::poll_background` takes those files
+  (`take_cold`) and asks for them first; when one arrives the canvas redraws. Other callers of
+  `TokenCache::chunk` (file view, hover) still read on demand. Files drawn at the text level are
+  touched (`SourceFile::touch`) so their text is the last to be let go: shaped chunks do not read
+  the text, and without the touch a file on screen could lose it and blink while it is read again.
+- A dropped or copied file is checked on its own thread (`DropChecks`): `is_file` and
+  `git check-ignore` run there; the notice and the media player follow when the answer comes.
+- The longest stall of the UI thread (from `new_events` to the end of `about_to_wait`) is logged at
+  debug level every 10 s (`Stall`).
