@@ -1167,7 +1167,7 @@ impl Layout {
             let fy = 0.25 + 0.65 * ((h >> 40) & 0xffff) as f32 / 65535.0;
             return Some(([node.rect.x + node.rect.w * fx, node.rect.y + node.rect.h * fy], false));
         }
-        let r = node.cell_rect(site.line, site.col as u32, site.len as u32);
+        let r = node.cell_rect(site.line, site.col, site.len);
         Some(([r.x, r.y + r.h * 0.5], true))
     }
 

@@ -2,6 +2,8 @@
 
 use std::cmp::Reverse;
 
+use canvas_core::Site;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Options {
     pub case: bool,
@@ -75,7 +77,7 @@ impl Matcher {
             }
             How::Regex(re) => {
                 let (mut col, mut counted) = (0, 0);
-                for m in re.find_iter(line).filter(|m| !m.is_empty()) {
+                for m in re.find_iter(line) {
                     if self.word && !alone(line[..m.start()].chars().next_back(), line[m.end()..].chars().next()) {
                         continue;
                     }
@@ -87,6 +89,22 @@ impl Matcher {
                 }
             }
         }
+    }
+
+    /// Like `each`, for the text of a file as it is typed (with its tabs): columns and lengths are
+    /// those of the display, where a tab fills up to the next tab stop.
+    pub fn each_display(&self, line: &str, mut found: impl FnMut(usize, usize) -> bool) {
+        if !line.contains('\t') {
+            return self.each(line, found);
+        }
+        let mut shown = Vec::with_capacity(line.len() + 1);
+        let mut at = 0;
+        for c in line.chars() {
+            shown.push(at);
+            at += if c == '\t' { canvas_core::TAB_WIDTH - at % canvas_core::TAB_WIDTH } else { 1 };
+        }
+        shown.push(at);
+        self.each(line, |col, len| found(shown[col], shown[col + len] - shown[col]));
     }
 
     pub fn first(&self, text: &str) -> Option<(usize, usize)> {
@@ -117,6 +135,101 @@ impl Matcher {
         }
         let found: String = line[start..].chars().take(len).collect();
         preserve_case(&found, &out)
+    }
+}
+
+/// The most matches kept for one file.
+pub const MOST_HITS: usize = 100_000;
+
+#[derive(PartialEq, Eq)]
+struct Key {
+    file: u32,
+    query: String,
+    options: Options,
+}
+
+/// The matches of a query in one file, kept between keystrokes and Next/Previous: only the lines
+/// that changed since the last look are searched again.
+#[derive(Default)]
+pub struct Cache {
+    key: Option<Key>,
+    rev: u64,
+    hashes: Vec<u64>,
+    hits: Vec<Site>,
+}
+
+fn hashed(line: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    line.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Cache {
+    pub fn hits(&self) -> &[Site] {
+        &self.hits
+    }
+
+    pub fn forget(&mut self) {
+        *self = Cache::default();
+    }
+
+    /// Whether the cache holds the matches of this very text (`rev` names the text typed so far).
+    pub fn holds(&self, file: u32, query: &str, options: Options, rev: u64) -> bool {
+        self.rev == rev && self.key.as_ref().is_some_and(|k| k.file == file && k.query == query && k.options == options)
+    }
+
+    /// Brings the matches up to date with the `count` lines given by `line`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh<'a>(
+        &mut self,
+        file: u32,
+        query: &str,
+        options: Options,
+        rev: u64,
+        matcher: &Matcher,
+        count: usize,
+        line: impl Fn(usize) -> &'a str,
+    ) {
+        let same = self.key.as_ref().is_some_and(|k| k.file == file && k.query == query && k.options == options);
+        let hashes: Vec<u64> = (0..count).map(|i| hashed(line(i))).collect();
+        let scan = |from: usize, to: usize| {
+            let mut found = Vec::new();
+            for at in from..to {
+                if found.len() >= MOST_HITS {
+                    break;
+                }
+                matcher.each_display(line(at), |col, len| {
+                    found.push(Site { file, line: at as u32, col: col as u32, len: len as u32 });
+                    found.len() < MOST_HITS
+                });
+            }
+            found
+        };
+        self.rev = rev;
+        if !same {
+            self.hits = scan(0, count);
+            self.hashes = hashes;
+            self.key = Some(Key { file, query: query.to_string(), options });
+            return;
+        }
+        if hashes == self.hashes {
+            return;
+        }
+        let (old, new) = (self.hashes.len(), hashes.len());
+        let shared = old.min(new);
+        let before = (0..shared).take_while(|&i| hashes[i] == self.hashes[i]).count();
+        let after = (0..shared - before).take_while(|&i| hashes[new - 1 - i] == self.hashes[old - 1 - i]).count();
+        let (old_end, new_end) = (old - after, new - after);
+        let start = self.hits.partition_point(|h| (h.line as usize) < before);
+        let end = self.hits.partition_point(|h| (h.line as usize) < old_end);
+        let fresh = scan(before, new_end);
+        for hit in &mut self.hits[end..] {
+            hit.line = (hit.line as usize + new_end - old_end) as u32;
+        }
+        self.hits.splice(start..end, fresh);
+        self.hits.truncate(MOST_HITS);
+        self.hashes = hashes;
     }
 }
 
@@ -225,10 +338,79 @@ mod tests {
         let re = Options { regex: true, ..PLAIN };
         assert_eq!(hits("a.b", re, "ñé axb"), vec![(3, 3)]);
         assert_eq!(hits("^start", re, "start start"), vec![(0, 5)]);
-        assert_eq!(hits("x*", re, "ab"), vec![]);
+        assert_eq!(hits("x*", re, "ab"), vec![(0, 0), (1, 0), (2, 0)]);
         assert_eq!(hits("ALPHA", re, "alpha"), vec![(0, 5)]);
         assert_eq!(hits("ALPHA", Options { case: true, ..re }, "alpha"), vec![]);
         assert!(Matcher::new("(unclosed", re).is_err());
+    }
+
+    #[test]
+    fn zero_width_matches_are_kept_and_the_search_moves_on() {
+        let re = Options { regex: true, ..PLAIN };
+        assert_eq!(hits("^", re, "ab"), vec![(0, 0)]);
+        assert_eq!(hits("$", re, "ab"), vec![(2, 0)]);
+        assert_eq!(hits(r"\b", re, "ab cd"), vec![(0, 0), (2, 0), (3, 0), (5, 0)]);
+        assert_eq!(hits("x*", re, "ñé"), vec![(0, 0), (1, 0), (2, 0)]);
+        assert_eq!(hits("a|", re, "ba"), vec![(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn matches_past_the_old_column_limit_are_found() {
+        let line = format!("{}needle", "x".repeat(70_000));
+        assert_eq!(hits("needle", PLAIN, &line), vec![(70_000, 6)]);
+        let re = Options { regex: true, ..PLAIN };
+        assert_eq!(hits("needle", re, &line), vec![(70_000, 6)]);
+    }
+
+    fn shown(query: &str, options: Options, line: &str) -> Vec<(usize, usize)> {
+        let matcher = Matcher::new(query, options).unwrap();
+        let mut out = Vec::new();
+        matcher.each_display(line, |col, len| {
+            out.push((col, len));
+            true
+        });
+        out
+    }
+
+    #[test]
+    fn the_source_text_is_searched_and_the_columns_are_those_of_the_display() {
+        assert_eq!(shown("b", PLAIN, "\tab\tb"), vec![(5, 1), (8, 1)]);
+        assert_eq!(shown("\t", PLAIN, "a\tb"), vec![(1, 3)]);
+        assert_eq!(shown(r"\t", Options { regex: true, ..PLAIN }, "\t\t"), vec![(0, 4), (4, 4)]);
+        assert_eq!(shown("a b", PLAIN, "a\tb a b"), vec![(6, 3)]);
+        assert_eq!(shown("b", PLAIN, "no tabs b"), hits("b", PLAIN, "no tabs b"));
+    }
+
+    fn look(cache: &mut Cache, query: &str, rev: u64, text: &str) -> Vec<(u32, u32, u32)> {
+        let matcher = Matcher::new(query, PLAIN).unwrap();
+        let lines: Vec<&str> = text.split('\n').collect();
+        cache.refresh(0, query, PLAIN, rev, &matcher, lines.len(), |i| lines[i]);
+        cache.hits().iter().map(|h| (h.line, h.col, h.len)).collect()
+    }
+
+    #[test]
+    fn the_cache_updates_only_what_an_edit_touched() {
+        let mut cache = Cache::default();
+        assert_eq!(look(&mut cache, "ab", 1, "ab\nxx\nab ab\nyy"), vec![(0, 0, 2), (2, 0, 2), (2, 3, 2)]);
+        assert!(cache.holds(0, "ab", PLAIN, 1) && !cache.holds(0, "ab", PLAIN, 2) && !cache.holds(1, "ab", PLAIN, 1));
+        assert_eq!(look(&mut cache, "ab", 2, "ab\nxab\nab ab\nyy"), vec![(0, 0, 2), (1, 1, 2), (2, 0, 2), (2, 3, 2)]);
+        let longer = look(&mut cache, "ab", 3, "ab\nnew\nxx\nxab\nab ab\nyy");
+        assert_eq!(longer, vec![(0, 0, 2), (3, 1, 2), (4, 0, 2), (4, 3, 2)]);
+        assert_eq!(look(&mut cache, "ab", 4, "ab\nyy"), vec![(0, 0, 2)]);
+        assert_eq!(look(&mut cache, "ab", 5, "ab\nyy"), vec![(0, 0, 2)]);
+        assert_eq!(look(&mut cache, "ab", 6, ""), vec![]);
+        assert_eq!(look(&mut cache, "yy", 7, "ab\nyy"), vec![(1, 0, 2)]);
+    }
+
+    #[test]
+    fn the_cache_agrees_with_a_fresh_search_after_any_edit() {
+        let texts = ["a\na\na", "a\nb\na", "b\na\na\na", "a", "", "a\na\nb\nb\na\na", "b\nb"];
+        let mut cache = Cache::default();
+        for (rev, text) in texts.iter().enumerate() {
+            let cached = look(&mut cache, "a", rev as u64, text);
+            let fresh = look(&mut Cache::default(), "a", 0, text);
+            assert_eq!(cached, fresh, "{text:?}");
+        }
     }
 
     #[test]

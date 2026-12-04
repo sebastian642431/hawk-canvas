@@ -19,8 +19,8 @@ pub struct SymRef {
 pub struct Site {
     pub file: u32,
     pub line: u32,
-    pub col: u16,
-    pub len: u16,
+    pub col: u32,
+    pub len: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,7 +33,7 @@ pub enum RelKind {
 }
 
 /// A file, a line and a column: where a call is made or where what it calls is.
-pub type CallPlace = (u32, u32, u16);
+pub type CallPlace = (u32, u32, u32);
 
 impl RelKind {
     pub const ALL: [RelKind; 5] = [
@@ -571,15 +571,15 @@ impl Repo {
 
     pub fn sym_site(&self, r: SymRef) -> Site {
         let s = self.sym(r);
-        let len = self.sym_name(r).chars().count().min(u16::MAX as usize) as u16;
-        Site { file: r.file, line: s.line, col: s.col, len }
+        let len = self.sym_name(r).chars().count() as u32;
+        Site { file: r.file, line: s.line, col: s.col as u32, len }
     }
 
     pub fn sym_line_start(&self, r: SymRef) -> Site {
         let f = &self.files[r.file as usize];
         let s = self.sym(r);
         let indent = f.line(s.line as usize).chars().take_while(|c| *c == ' ').count();
-        Site { file: r.file, line: s.line, col: indent.min(u16::MAX as usize) as u16, len: 0 }
+        Site { file: r.file, line: s.line, col: indent as u32, len: 0 }
     }
 
     pub fn sym_container(&self, r: SymRef) -> Option<&str> {
@@ -625,7 +625,7 @@ impl Repo {
             name = stripped;
             len -= 1;
         }
-        Some((Site { file, line, col: t.col, len }, name))
+        Some((Site { file, line, col: t.col as u32, len: len as u32 }, name))
     }
 
     pub fn search_text(&self, query: &str, max: usize) -> (Vec<Site>, bool) {
@@ -634,7 +634,7 @@ impl Repo {
         }
         let ignore_case = !query.chars().any(|c| c.is_uppercase());
         let needle = query.as_bytes();
-        let cols = query.chars().count().min(u16::MAX as usize) as u16;
+        let cols = query.chars().count() as u32;
         let found = std::sync::atomic::AtomicUsize::new(0);
         let per_file: Vec<Vec<Site>> = self
             .files
@@ -651,12 +651,7 @@ impl Repo {
                         let line = line_starts.partition_point(|&s| s as usize <= off) - 1;
                         let start = line_starts[line] as usize;
                         let col = text.get(start..off).map(|t| t.chars().count()).unwrap_or(0);
-                        hits.push(Site {
-                            file: fi as u32,
-                            line: line as u32,
-                            col: col.min(u16::MAX as usize) as u16,
-                            len: cols,
-                        });
+                        hits.push(Site { file: fi as u32, line: line as u32, col: col as u32, len: cols });
                         hits.len() < max
                     })
                 });
@@ -684,7 +679,7 @@ impl Repo {
             return None;
         }
         let name = f.text()[t.range()].trim_end_matches('!');
-        let site = Site { file, line, col: t.col, len: name.chars().count().min(u16::MAX as usize) as u16 };
+        let site = Site { file, line, col: t.col as u32, len: name.chars().count() as u32 };
         if let Some(index) = f.analysis.symbols.iter().position(|s| s.name_start == t.start) {
             return Some((SymRef { file, index: index as u32 }, site));
         }
@@ -834,7 +829,7 @@ impl Repo {
                 symbol_at_line(&f.analysis.symbols, line as u32).map(|index| SymRef { file: fi, index: index as u32 });
             out.push(Relation {
                 kind: if call { RelKind::IncomingCall } else { RelKind::Reference },
-                from: Site { file: fi, line: line as u32, col: t.col, len: s.def.len },
+                from: Site { file: fi, line: line as u32, col: t.col as u32, len: s.def.len },
                 to: s.def,
                 other: enclosing,
             });
@@ -875,7 +870,7 @@ impl Repo {
                 }
                 rel.items.push(Relation {
                     kind: RelKind::OutgoingCall,
-                    from: Site { file: target.file, line, col: t.col, len: callee.chars().count() as u16 },
+                    from: Site { file: target.file, line, col: t.col as u32, len: callee.chars().count() as u32 },
                     to: self.sym_site(d),
                     other: Some(d),
                 });
@@ -939,14 +934,14 @@ impl Repo {
         rel
     }
 
-    pub fn refine(&self, rel: &mut Relations, uses: &[(u32, u32, u16)]) {
+    pub fn refine(&self, rel: &mut Relations, uses: &[(u32, u32, u32)]) {
         let def = self.sym_site(rel.target);
-        let wanted: HashSet<(u32, u32, u16)> = uses.iter().copied().collect();
+        let wanted: HashSet<(u32, u32, u32)> = uses.iter().copied().collect();
         let place = |site: &Site| (site.file, site.line, site.col);
         let used = |r: &Relation| !matches!(r.kind, RelKind::Reference | RelKind::IncomingCall);
         rel.items.retain(|r| used(r) || wanted.contains(&place(&r.from)));
-        let known: HashSet<(u32, u32, u16)> = rel.items.iter().filter(|r| !used(r)).map(|r| place(&r.from)).collect();
-        let mut missing: Vec<(u32, u32, u16)> =
+        let known: HashSet<(u32, u32, u32)> = rel.items.iter().filter(|r| !used(r)).map(|r| place(&r.from)).collect();
+        let mut missing: Vec<(u32, u32, u32)> =
             wanted.into_iter().filter(|at| !known.contains(at) && *at != place(&def)).collect();
         missing.sort_unstable();
         let mut tokens: Option<((u32, usize), Tokens)> = None;
@@ -961,7 +956,7 @@ impl Repo {
                 tokens = Some(((file, chunk), f.tokenize_chunk(chunk)));
             }
             let toks = tokens.as_ref().unwrap().1.line(line as usize - chunk * CHUNK_LINES);
-            let call = toks.iter().position(|t| t.col == col).is_some_and(|k| is_call(f.text(), toks, k));
+            let call = toks.iter().position(|t| t.col as u32 == col).is_some_and(|k| is_call(f.text(), toks, k));
             let enclosing = symbol_at_line(&f.analysis.symbols, line).map(|index| SymRef { file, index: index as u32 });
             rel.items.push(Relation {
                 kind: if call { RelKind::IncomingCall } else { RelKind::Reference },
@@ -976,12 +971,12 @@ impl Repo {
 
     /// The symbol named at a place: the one whose name starts there, else the first one
     /// defined on that line (a server may point at another part of an `impl` line).
-    pub fn symbol_named_at(&self, file: u32, line: u32, col: u16) -> Option<SymRef> {
+    pub fn symbol_named_at(&self, file: u32, line: u32, col: u32) -> Option<SymRef> {
         let symbols = &self.files.get(file as usize)?.analysis.symbols;
         let start = symbols.partition_point(|s| s.line < line);
         let count = symbols[start..].iter().take_while(|s| s.line == line).count();
         let on_line = &symbols[start..start + count];
-        let at = on_line.iter().position(|s| s.col == col).unwrap_or(0);
+        let at = on_line.iter().position(|s| s.col as u32 == col).unwrap_or(0);
         on_line.get(at)?;
         Some(SymRef { file, index: (start + at) as u32 })
     }
@@ -995,7 +990,7 @@ impl Repo {
         calls.sort_unstable();
         let has_line =
             |file: u32, line: u32| self.files.get(file as usize).is_some_and(|f| (line as usize) < f.line_count());
-        let mut seen: HashSet<(u32, u32, u16)> = HashSet::new();
+        let mut seen: HashSet<(u32, u32, u32)> = HashSet::new();
         for ((file, line, col), (to_file, to_line, to_col)) in calls {
             if !has_line(file, line) || !has_line(to_file, to_line) {
                 continue;
@@ -1027,12 +1022,12 @@ impl Repo {
 
     /// Puts what a language server says implements the target in place of the guessed
     /// implementations. A place is where the implementation is named.
-    pub fn refine_implementations(&self, rel: &mut Relations, places: &[(u32, u32, u16)]) {
+    pub fn refine_implementations(&self, rel: &mut Relations, places: &[(u32, u32, u32)]) {
         rel.items.retain(|r| r.kind != RelKind::Implementation);
         let def = self.sym_site(rel.target);
         let mut places = places.to_vec();
         places.sort_unstable();
-        let mut seen: HashSet<(u32, u32, u16)> = HashSet::new();
+        let mut seen: HashSet<(u32, u32, u32)> = HashSet::new();
         for (file, line, col) in places {
             let Some(f) = self.files.get(file as usize).filter(|f| (line as usize) < f.line_count()) else { continue };
             if (file, line, col) == (def.file, def.line, def.col) {

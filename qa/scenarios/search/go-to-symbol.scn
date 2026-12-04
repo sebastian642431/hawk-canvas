@@ -1,0 +1,31 @@
+title: The quick open box with @ goes to a symbol of the file in front, # to a symbol of the folder and : to a line; each flies the camera there
+folders: rust-small
+limit: 40
+forbid-log: WARN.*script
+forbid-log: script: ignoring
+forbid-log: panicked
+
+wait 3000
+goto main.rs
+wait 800
+quick @
+wait 600
+mark symbols-of-the-file
+wait 450
+press Escape
+wait 400
+quick #fn
+wait 600
+mark symbols-of-the-folder
+wait 450
+press Escape
+wait 400
+quick :3
+wait 600
+mark go-to-line
+wait 450
+press Enter
+wait 1200
+mark flown-to-line
+wait 450
+quit

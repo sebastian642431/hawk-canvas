@@ -570,8 +570,8 @@ const WHOLE_MESSAGES: usize = 1500;
 
 fn go_to_problem(repo: &canvas_core::Repo, rel: &str, d: &crate::ext::Diagnostic) -> Option<Action> {
     let file = repo.file_index(rel)?;
-    let len = d.end_col.saturating_sub(d.col).clamp(1, 400) as u16;
-    Some(Action::FlyToSite(Site { file: file as u32, line: d.line, col: d.col.min(u16::MAX as u32) as u16, len }))
+    let len = d.end_col.saturating_sub(d.col).clamp(1, 400);
+    Some(Action::FlyToSite(Site { file: file as u32, line: d.line, col: d.col, len }))
 }
 
 /// `src/a.ts:12:5 warning: the message (source(code))`, the way a terminal would print it.
