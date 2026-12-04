@@ -201,6 +201,7 @@ struct DepPen<'a> {
     marks: &'a mut Vec<DepMark>,
     scale: f32,
     groups: Option<&'a [u32]>,
+    cycle_color: Option<u32>,
 }
 
 impl DepPen<'_> {
@@ -218,6 +219,7 @@ impl DepPen<'_> {
                 }
                 let (Some(a), Some(b)) = (anchor(e.from, e.line), anchor(e.to, 0)) else { continue };
                 let stroke = Stroke { dashed: dashed(e), arrow };
+                let color = self.cycle_color.filter(|_| r.deps.in_cycle(e)).unwrap_or(color);
                 push_edge(self.out, a, b, color, edge_width(1, self.scale), stroke);
                 done.edges += 1;
                 done.curves += 1;
@@ -240,8 +242,11 @@ impl DepPen<'_> {
             let a = if from.is_dir() { box_end(from.rect, mb) } else { ma };
             let z = if to.is_dir() { box_end(to.rect, ma) } else { mb };
             let stroke = Stroke { dashed: b.cyclic, arrow };
+            let red = self.cycle_color.filter(|_| b.cyclic);
+            let color = red.unwrap_or(color);
             push_edge(self.out, a, z, color, edge_width(b.count, self.scale), stroke);
-            if b.count > 1 && (from.is_dir() || to.is_dir()) && self.marks.len() < MAX_DEP_MARKS {
+            let folders = from.is_dir() || to.is_dir();
+            if (b.count > 1 || red.is_some()) && folders && self.marks.len() < MAX_DEP_MARKS {
                 self.marks.push(DepMark { at: curve_point(a, z, 0.5), count: b.count, color: with_alpha(color, 1.0) });
             }
             done.edges += b.count as usize;
@@ -262,10 +267,13 @@ pub fn build_curves(page: &mut Page, filters: &RelFilters, deps: &DepFilters, sc
     let min_size = GROUP_PX * scale / 2f32.powf(step as f32 / 2.0);
     let mut marks = Vec::new();
     let mut bundled = false;
-    if deps.all {
-        let edges: Vec<&Edge> = r.deps.edges.iter().filter(|e| deps.kinds[e.kind.index()]).collect();
+    let cycle_color = deps.cycles.then(|| with_alpha(theme::get().dep_cycle, 0.9));
+    if deps.all || deps.cycles {
+        let every = deps.all;
+        let edges: Vec<&Edge> =
+            r.deps.edges.iter().filter(|e| deps.kinds[e.kind.index()] && (every || r.deps.in_cycle(e))).collect();
         let groups = (edges.len() > BUNDLE_FROM).then(|| r.layout.groups(min_size, page.selected));
-        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref() };
+        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref(), cycle_color };
         let color = with_alpha(theme::get().dep_out, 0.35);
         bundled |= pen.draw(r, &edges, color, MAX_DEP_CURVES).bundled;
     }
@@ -273,7 +281,7 @@ pub fn build_curves(page: &mut Page, filters: &RelFilters, deps: &DepFilters, sc
         let (outgoing, incoming) = crossing(r, node, deps);
         let total = outgoing.len() + incoming.len();
         let groups = (total > BUNDLE_FROM).then(|| r.layout.groups(min_size, Some(node)));
-        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref() };
+        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref(), cycle_color };
         let colors = theme::get();
         let went = pen.draw(r, &outgoing, with_alpha(colors.dep_out, 0.7), MAX_DEP_CURVES);
         let came = pen.draw(r, &incoming, with_alpha(colors.dep_in, 0.7), MAX_DEP_CURVES - went.curves);

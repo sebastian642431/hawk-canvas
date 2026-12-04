@@ -1,0 +1,25 @@
+title: Import cycles turn red with their folder-level ticks when the toggle is on, and go back when it is off
+folders: deps-folders
+limit: 90
+expect-log: script: deps \d+ of \d+ edges drawn
+
+wait 3000
+right deps
+fit
+wait 1000
+deps cycles on
+wait 1500
+mark cycles-red-folders
+wait 500
+goto src/core/core0/core0.ts
+wait 1500
+zoom 0.25
+wait 1200
+mark cycles-red-files
+wait 500
+deps report
+deps cycles off
+wait 1500
+mark cycles-back
+wait 500
+quit

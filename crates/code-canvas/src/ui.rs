@@ -27,6 +27,7 @@ mod find_bar;
 mod git_panel;
 mod goto;
 mod history_panel;
+mod markers;
 mod minimap;
 mod progress_banner;
 mod rebase_panel;
@@ -40,6 +41,7 @@ pub use crate::rails::Side;
 pub use console::ConsoleOp;
 pub use files_tree::{Clip as TreeClip, DropAt, TreeOp};
 pub use find_bar::{Find, FindIn, FindKept, FindOp};
+pub use markers::Markers;
 pub use minimap::{Minimap, REACH as MINIMAP_REACH};
 pub use search_panel::{SearchOp, SearchView};
 pub use settings::{ask_reset as settings_ask_reset, SettingsView, Tab as SettingsTab};
@@ -356,6 +358,7 @@ pub struct UiState {
     pub workspace: Vec<WorkspaceRow>,
     pub agents: Vec<AgentView>,
     pub agent_marks: Vec<AgentMark>,
+    pub markers: Markers,
     pub agent_trails: Vec<AgentTrail>,
     pub claude_connected: bool,
     pub restricted: bool,
@@ -453,6 +456,7 @@ impl Default for UiState {
             workspace: Vec::new(),
             agents: Vec::new(),
             agent_marks: Vec::new(),
+            markers: Default::default(),
             agent_trails: Vec::new(),
             claude_connected: false,
             restricted: false,
@@ -1170,6 +1174,9 @@ pub fn build(
     following_bar(&ctx, st, canvas, commit_shown, actions);
     if !bare && st.prefs.minimap && st.tabs.front().is_none() {
         minimap::minimap(&ctx, st, canvas, pages.get(active), ext, actions);
+    }
+    if !bare && !in_tab {
+        markers::markers(&ctx, st, canvas, pages.get(active).map(|page| page.id), actions);
     }
     share_panel(&ctx, st, actions);
     card_menu(&ctx, st, canvas, actions);

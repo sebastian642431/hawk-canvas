@@ -1362,6 +1362,7 @@ impl App {
             if skipped(&rel) {
                 continue;
             }
+            self.ui.markers.touch(now, self.pages[i].id, &rel);
             if self.sharing.session.is_some() {
                 self.sharing.touched.push((self.pages[i].id, rel.clone()));
             }
@@ -5074,6 +5075,7 @@ impl App {
                 let (what, on) = arg.split_once(' ').unwrap_or((arg.as_str(), "on"));
                 match what {
                     "all" => self.ui.deps.all = on == "on",
+                    "cycles" => self.ui.deps.cycles = on == "on",
                     "selected" => self.ui.deps.selected = on == "on",
                     "arrange" => self.apply(Action::Arrange(on == "on")),
                     "order" => {
@@ -7154,7 +7156,8 @@ impl ApplicationHandler for App {
         let wake = [self.next_repaint, tick, notice].into_iter().flatten().min();
         let look_again = self.own_build.is_some().then(|| self.build_checked + Duration::from_secs(5));
         let churn_again = self.churn.is_busy().then(|| now + Duration::from_secs(5));
-        let wake = [wake, look_again, churn_again].into_iter().flatten().min();
+        let marker_ends = self.ui.markers.next_expiry();
+        let wake = [wake, look_again, churn_again, marker_ends].into_iter().flatten().min();
         if progressing && shown && now >= self.last_tick + tick_every {
             self.last_tick = now;
             let seen = self.pages.iter().fold(0u64, |acc, p| match &p.state {

@@ -119,12 +119,13 @@ pub struct Selection {
 pub struct DepFilters {
     pub selected: bool,
     pub all: bool,
+    pub cycles: bool,
     pub kinds: [bool; 5],
 }
 
 impl Default for DepFilters {
     fn default() -> Self {
-        DepFilters { selected: true, all: false, kinds: [true; 5] }
+        DepFilters { selected: true, all: false, cycles: false, kinds: [true; 5] }
     }
 }
 
