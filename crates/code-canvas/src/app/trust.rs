@@ -103,6 +103,12 @@ impl App {
         log::info!("{} is {}", folder.display(), if trusted { "trusted" } else { "kept in restricted mode" });
         self.trust.set(folder, shared, trusted, answer != ui::Answer::Cancel);
         self.trust_asked.insert(folder.to_path_buf());
+        if trusted {
+            let pages: Vec<u32> = self.pages.iter().filter(|p| p.root == folder).map(|p| p.id).collect();
+            for id in pages {
+                self.read_dependencies(id);
+            }
+        }
     }
 }
 

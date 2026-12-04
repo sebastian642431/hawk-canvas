@@ -1,7 +1,8 @@
-title: Each manifest shows how its dependencies stand, a click on a version offers what to change it to, updates rewrite the file as one undoable edit, and the private scope is asked only of its own registry, with its token
+title: In a trusted folder, each manifest shows how its dependencies stand, a click on a version offers what to change it to, updates rewrite the file as one undoable edit, and the private scope is asked only of its own registry, with its token
 folders: versions-manifests
 registry: on
 limit: 120
+expect-log: versions-manifests is trusted
 expect-log: script: versions package\.json line 6 react \^18\.2\.0 -> ↑ 19\.1\.0 \(Behind\) \[latest \^19\.1\.0 \| latest 18\.x \^18\.3\.1 \| latest 18\.2\.x \^18\.2\.5\]
 expect-log: script: versions package\.json line 7 @latin-securities/widgets \^1\.0\.0 -> ↑ 2\.0\.0 \(Behind\)
 expect-log: script: versions package\.json line 8 left-pad 1\.0\.0 -> ↑ 1\.3\.0 \(Behind\)
@@ -24,6 +25,10 @@ expect-file: {WORK}/registry.log :: /npm\.pkg\.github\.com/@latin-securities/wid
 absent-file: {WORK}/leak.txt
 
 wait 2500
+trust
+wait 800
+answer Trust the folder
+wait 1500
 goto package.json
 wait 3000
 versions report package.json
