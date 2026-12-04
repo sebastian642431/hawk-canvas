@@ -1,4 +1,5 @@
 title: Another program rewrites the very line that has unsaved text, with ordinary text; the app asks Keep mine, Take disk or Compare, and Take disk drops the unsaved text
+prefs: {"autosave": false}
 folders: edit-odd
 limit: 50
 forbid-log: cannot edit

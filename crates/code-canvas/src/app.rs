@@ -2618,6 +2618,11 @@ impl App {
     }
 
     fn confirm_exit(&mut self) -> bool {
+        if self.ui.prefs.autosave && self.typed.take().is_some() {
+            let mut unsaved = self.unsaved();
+            unsaved.extend(self.share_unsaved());
+            self.save_some(unsaved, false, true);
+        }
         self.write_backups();
         true
     }

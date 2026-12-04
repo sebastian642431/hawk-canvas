@@ -24,3 +24,5 @@ web report
 console echo changed > touched-by-the-build.txt
 wait 4000
 mark c-after-the-reload
+wait 500
+quit

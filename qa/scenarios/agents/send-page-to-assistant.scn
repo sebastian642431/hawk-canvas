@@ -20,3 +20,5 @@ wait 4500
 web send
 wait 3000
 mark the-page-text-in-the-assistant-with-a-curve
+wait 500
+quit

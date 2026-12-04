@@ -11,6 +11,8 @@ wait 300
 mark pill-glows
 wait 2000
 palette View: Classes Lens On
+wait 500
+press enter
 wait 2000
 mark pill-two
 wait 500
@@ -19,6 +21,8 @@ wait 1500
 mark pill-one
 wait 500
 palette View: Classes Lens Off
+wait 500
+press enter
 wait 1500
 mark pill-gone
 wait 500

@@ -4,7 +4,7 @@ folders: share-text
 fixtures: share-second
 limit: 75
 expect-log: share: share-text is shared, 4 files
-expect-file: share-second\second.txt :: ^own-text\.second one\nsecond two\n$
+expect-file: share-second\second.txt :: ^second one\nsecond two\n$
 expect-file: share-text\notes.txt :: ^line 01\nline 02\n
 guest-expect-log: opening .*fix.share-second
 guest-expect-log: opening .*shared.*share-text

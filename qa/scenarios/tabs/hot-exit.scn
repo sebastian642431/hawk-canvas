@@ -1,9 +1,10 @@
 title: Unsaved text is kept when the app closes, and started again it offers to restore it, which opens it as unsaved changes that can be saved
+prefs: {"autosave": false}
 folders: edit-odd
 limit: 70
 forbid-log: cannot edit
 forbid-log: script: ignoring
-expect-log: saved .*a\.txt
+again-expect-log: saved .*a\.txt
 expect-file: edit-odd/a.txt :: (?-i)\AKEPTfirst of a\n
 again-forbid-log: nothing offers
 

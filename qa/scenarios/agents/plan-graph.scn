@@ -16,7 +16,9 @@ forbid-log: could not be written
 
 wait 3000
 trust
-wait 500
+wait 800
+answer Trust the folder
+wait 800
 touch .hawk/fake-assistant.cmd @echo off\necho The fake assistant was asked: %*\nping -n 40 127.0.0.1 >nul
 touch .hawk/plan.json {"tasks":[{"id":"t1","title":"Read the parser","prompt":"Read the parser and list what is odd"},{"id":"t2","title":"Fix the odd parts","assistant":"codex","depends_on":["t1"]},{"id":"t3","title":"Write tests for it","parent":"t1","depends_on":["t1"]}]}
 wait 2500
@@ -33,4 +35,5 @@ mark t1-needs-you
 plan done t1
 wait 3000
 mark t2-and-t3-working
+wait 1000
 quit

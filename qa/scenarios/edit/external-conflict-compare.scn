@@ -1,4 +1,5 @@
 title: The same conflict answered with Compare shows the unsaved text against the text on disk in the diff card, and nothing is written
+prefs: {"autosave": false}
 folders: edit-odd
 limit: 50
 forbid-log: cannot edit

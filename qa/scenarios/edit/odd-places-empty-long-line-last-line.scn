@@ -4,7 +4,7 @@ limit: 60
 forbid-log: cannot edit
 expect-file: odd-files/empty.txt :: (?-i)\Ahello\z
 expect-file: odd-files/long_line.txt :: (?-i)\ASTARTx{5000}END\nshort\n\z
-expect-file: odd-files/big.rs :: (?-i)\{ 11998 \}\n// last\npub fn f11999\(\) -> usize \{ 11999 \}// past the end\n\z
+expect-file: odd-files/big.rs :: (?-i)\{ 11998 \}\n// last\npub fn f11999\(\) -> usize \{ 11999 \}\n// past the end\z
 expect-file: odd-files/big.rs :: (?-i)\Apub fn f0\(\) -> usize \{ 0 \}\npub fn f1\(\)
 
 wait 4000

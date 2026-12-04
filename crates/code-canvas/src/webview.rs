@@ -544,6 +544,13 @@ mod platform {
         Some(holes)
     }
 
+    fn only_its_corner(holes: &[[i32; 4]], w: i32, h: i32) -> bool {
+        const CORNER: i32 = 48;
+        holes.iter().all(|&[left, top, right, bottom]| {
+            right >= w - 1 && bottom >= h - 1 && right - left.max(0) <= CORNER && bottom - top.max(0) <= CORNER
+        })
+    }
+
     pub struct WebViews {
         shared: Arc<Mutex<Shared>>,
         views: HashMap<String, View>,
@@ -1089,11 +1096,12 @@ mod platform {
         }
 
         pub fn capture(&self, handle: &str) -> Option<egui::ColorImage> {
-            let view = self
-                .views
-                .get(handle)
-                .filter(|view| self.web.contains_key(handle) && view.holes.is_empty() && !view.veiled)?;
+            let view = self.views.get(handle).filter(|view| self.web.contains_key(handle) && !view.veiled)?;
             let picture = picture_of(view.web.hwnd().0)?;
+            let [w, h] = picture.size;
+            if !only_its_corner(&view.holes, w as i32, h as i32) {
+                return None;
+            }
             (!crate::web_card::blank(&picture)).then_some(picture)
         }
 
@@ -1213,6 +1221,15 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_page_with_only_its_resize_grip_cut_out_can_be_pictured() {
+            assert!(only_its_corner(&[], 788, 544));
+            assert!(only_its_corner(&[[773, 530, 788, 544]], 788, 544), "the card's own grip in the corner");
+            assert!(!only_its_corner(&[[773, 530, 788, 544], [0, 0, 300, 40]], 788, 544), "a menu over the page");
+            assert!(!only_its_corner(&[[300, 200, 314, 214]], 788, 544), "a small cover inside the page");
+            assert!(!only_its_corner(&[[600, 400, 788, 544]], 788, 544), "a big cover in the corner");
+        }
 
         #[test]
         fn what_floats_over_a_page_is_cut_out_of_it() {
