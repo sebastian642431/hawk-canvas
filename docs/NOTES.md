@@ -2644,7 +2644,7 @@ keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" 
 | `remove` | `remove <path>` | Delete a file behind the app's back. |
 | `renamed` | `renamed <path> <new path>` | Rename (or move) a file behind the app's back. |
 | `count` | `count` | Logs "script: N files on the canvas, M cards", then whether the layout, the symbol index and the dependencies are what building them again gives ("script: not what building again gives: …" with what differs). |
-| `web` | `web open <url>`, `web report`, `web click <css>`, `web focus <id>`, `web follow on\|off`, `web fit\|tidy\|close-branch\|close-children` | Web page cards of the folder in front. `open` opens one in the middle of the canvas (logs "script: web open done\|refused"). `report` logs a line per card: "script: web card N of folder I parent None\|Some(P) live\|picture snapshot saved\|none follow true\|false url U title \"T\"". `click` clicks the first element a CSS selector finds in the live page of the card in focus (no `;` in it). `focus` puts a card in focus; `follow` sets its "Follow links here"; the rest are the trail tools on it. |
+| `web` | `web open <url>`, `web report`, `web click <css>`, `web focus <id>`, `web follow on\|off`, `web fit\|tidy\|close-branch\|close-children`, `web docs <path> <line> <col>`, `web preview [tab]`, `web device phone\|tablet\|desktop`, `web reload`, `web send` | Web page cards of the folder in front. `open` opens one in the middle of the canvas (logs "script: web open done\|refused"). `report` logs a line per card: "script: web card N of folder I parent None\|Some(P) live\|picture snapshot saved\|none follow true\|false url U title \"T\"". `click` clicks the first element a CSS selector finds in the live page of the card in focus (no `;` in it). `focus` puts a card in focus; `follow` sets its "Follow links here"; the rest are the trail tools on it. `report` also logs "script: web pin of card N is none\|file P\|console T device none\|phone\|tablet\|desktop". `docs` opens the docs card of the word at a 0-based line and column of a file of the folder in front. `preview` opens the preview of a console (the current one when no id is given). `device` and `reload` act on the card in focus; `send` pastes the text of the card in focus into the first console that runs Claude or Codex. |
 | `page` | `page <javascript>` | Run a line of script in the webview on screen: a click on something of an extension's page without the mouse. No `;` in it: that ends the step. |
 | `git` | `git stage [path]`, `git unstage [path]`, `git discard [path]`, `git commit <message>` | Source control. Discarding asks first. |
 | `install` | `install <publisher.name>` | Install an extension from Open VSX. |
@@ -4487,3 +4487,48 @@ WebView2 of a live card (handles `web-page:<page id>:<card id>`).
   be a request outside the sandboxed view); the header shows a globe. A card
   that stops being live closes its view, so coming back reloads the page.
 
+
+## Docs, local previews and page text for an assistant (W3-H)
+
+Three more things a web card can be, all built on the cards of W3-G
+(`web_card.rs`: `Pin`, `Device`, `pinned_place`, `page_text`, `for_assistant`,
+`reloads_for`, `assistant_of`; `docs.rs`: the address rules).
+
+- **Open docs.** Right-click a word of a file card (or a dependency line of a
+  `Cargo.toml` or `package.json`) and "Open docs for …" opens a web card to the
+  right of the file card, joined to it by a curve; a second one for the same
+  file and address is brought into focus instead. Addresses: `docs.rs`
+  (`<crate>/latest/<crate>/?search=<symbol>`, `std`, `core` and `alloc` on
+  doc.rust-lang.org), `npmjs.com/package/<name>` (scoped names too) for an
+  import or a dependency, and an MDN search for names of web platform in
+  JS, TS, HTML and CSS. A name or symbol that is not ASCII is never put in an
+  address. The card keeps `pin: File(path)` and is saved with the page, so it
+  returns as a picture until focused. It does not guess: a lowercase word that
+  is not a crate path in a Rust file gives no entry.
+- **Localhost preview.** `term.rs` looks for `http://localhost:PORT` and
+  `http://127.0.0.1:PORT` in what the shell prints with the same byte scan as
+  the cursor and device asks. `TAIL` is 40 bytes so an address split across two
+  chunks is found; an address counts when the byte after its port arrived in
+  the newest chunk, so it is reported once. The console header then shows a
+  globe button ("Open preview card"); the card is pinned to the console
+  (`Pin::Console`), starts as a phone (390x700 css pixels) and has phone,
+  tablet (820x760) and desktop (1280x760) buttons and a reload button. The
+  world size follows the zoom so the css size is what the buttons say.
+- **Auto reload.** A change the watcher reports under the folder (not under
+  `target`, `node_modules`, `.git`, `.hawk`, `.next`) arms a 500 ms deadline;
+  when it passes, each preview reloads unless its console printed something in
+  the last 500 ms (a build still running), in which case it waits another
+  500 ms. A preview that is only a picture reloads when it is shown live.
+- **Send to an assistant.** "Send the page text to <console>" in the menu of a
+  live web card reads `document.body.innerText` (capped at 200 KB, controls
+  removed) and pastes `Page: <address>` and the text into a console whose
+  running command is `claude` or `codex`, as a bracketed paste (escape and
+  carriage return characters removed) and never followed by Enter, so the
+  person reads and sends it. The consoles do not offer a send call, so this is
+  the existing input path of the console. A curve joins the page card to the
+  console header until either goes. Text only: no screenshot, no account, no
+  MCP.
+- **Scripts.** `web docs <path> <line> <col>`, `web preview [tab]`,
+  `web device phone|tablet|desktop`, `web reload`, `web send`; `web report`
+  adds "script: web pin of card N is …". QA: `console/localhost-preview.scn`,
+  `agents/send-page-to-assistant.scn`.

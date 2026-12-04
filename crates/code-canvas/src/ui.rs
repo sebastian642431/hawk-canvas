@@ -5620,7 +5620,7 @@ pub enum MenuOn {
     Canvas,
     Folder { path: String, collapsed: bool },
     File { path: String },
-    Web { page: usize, id: u64, follow_here: bool, live: bool },
+    Web { page: usize, id: u64, follow_here: bool, live: bool, assistants: Vec<(u64, String)> },
 }
 
 pub struct CardMenu {
@@ -5633,6 +5633,7 @@ pub struct CardMenu {
     pub untracked: bool,
     pub place: Option<Rect>,
     pub nothing_open: bool,
+    pub docs: Option<crate::docs::Docs>,
 }
 
 fn menu_row_key(ui: &mut egui::Ui, glyph: &str, label: &str, key: &str) -> bool {
@@ -5685,6 +5686,13 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
                     if menu_row(ui, file_tabs::codicon("go-to-file", icons::FILE), "Open in a tab") {
                         chosen.push(Action::Tabs(crate::file_tabs::TabOp::Open(path.into())));
                     }
+                    if let Some(docs) = &menu.docs {
+                        let book = crate::codicons::glyph("book").unwrap_or(icons::FILE_TEXT);
+                        let label = format!("Open docs for {}", crate::web_card::plain(&docs.label, 28));
+                        if menu_row(ui, book, &label) {
+                            chosen.push(Action::Web(WebOp::Docs(path.clone(), docs.url.clone())));
+                        }
+                    }
                     menu_gap(ui);
                     let part = |what: Part, line: u32| Action::Git(GitOp::Part { path: path.clone(), line, what });
                     if let Some(line) = menu.line {
@@ -5716,8 +5724,8 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
                         chosen.push(Action::ToggleCollapsed(path.clone()));
                     }
                 }
-                MenuOn::Web { page, id, follow_here, live } => {
-                    web_menu(ui, (*page, *id), *follow_here, *live, &mut chosen)
+                MenuOn::Web { page, id, follow_here, live, assistants } => {
+                    web_menu(ui, (*page, *id), (*follow_here, *live), assistants, &mut chosen)
                 }
                 MenuOn::Canvas => {}
             }
@@ -5806,7 +5814,13 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
     }
 }
 
-fn web_menu(ui: &mut egui::Ui, at: (usize, u64), follow_here: bool, live: bool, chosen: &mut Vec<Action>) {
+fn web_menu(
+    ui: &mut egui::Ui,
+    at: (usize, u64),
+    (follow_here, live): (bool, bool),
+    assistants: &[(u64, String)],
+    chosen: &mut Vec<Action>,
+) {
     let (page, id) = at;
     let globe = crate::codicons::glyph("globe").unwrap_or(icons::NETWORK);
     if !live && menu_row(ui, globe, "Show the page live") {
@@ -5830,6 +5844,15 @@ fn web_menu(ui: &mut egui::Ui, at: (usize, u64), follow_here: bool, live: bool, 
         chosen.push(Action::Web(WebOp::Outside(page, id)));
     }
     menu_gap(ui);
+    for (tab, name) in assistants {
+        let label = format!("Send the page text to {}", crate::web_card::plain(name, 24));
+        if menu_row(ui, icons::SEND, &label) {
+            chosen.push(Action::Web(WebOp::Send(page, id, *tab)));
+        }
+    }
+    if !assistants.is_empty() {
+        menu_gap(ui);
+    }
     if menu_row(ui, icons::SCAN, "Fit trail") {
         chosen.push(Action::Web(WebOp::Trail(Trail::Fit, Some(at))));
     }

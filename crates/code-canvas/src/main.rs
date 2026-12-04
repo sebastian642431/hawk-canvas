@@ -15,6 +15,7 @@ mod codicons;
 mod commit_ai;
 mod consoles;
 mod crash;
+mod docs;
 mod doodle;
 mod editor;
 mod ext;

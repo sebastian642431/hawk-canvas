@@ -1,0 +1,26 @@
+title: A local address printed by a console offers a preview card joined to it by a curve; the preview starts as a phone, can be a tablet or a desktop, and reloads by itself once the build is quiet after a file changed
+folders: rust-small
+web: on
+expect-log: console: .*bash.* in .*rust-small
+expect-log: a preview opens as card 1: http://127\.0\.0\.1:\d+/$
+expect-log: script: web pin of card 1 is console \d+ device phone
+expect-log: script: web pin of card 1 is console \d+ device tablet
+expect-log: a preview reloads after a change: web-page
+forbid-log: WARN.*script
+forbid-log: console: .* did not start
+forbid-log: script: web preview: no console
+
+wait 3000
+console echo "ready on {WEB}/ now"
+wait 2500
+web preview
+wait 4000
+mark a-phone-preview-joined-to-the-console
+web report
+web device tablet
+wait 1500
+mark b-the-same-preview-as-a-tablet
+web report
+console echo changed > touched-by-the-build.txt
+wait 4000
+mark c-after-the-reload

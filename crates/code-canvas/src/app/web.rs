@@ -1,16 +1,20 @@
 use super::*;
 use crate::ui::{Trail, WebOp};
-use crate::web_card::{self, Snapshots};
-use crate::webview::WebEvent;
+use crate::web_card::{self, Device, Pin, Snapshots};
+use crate::webview::{WebEvent, WebGo};
 
 const CAPTURE_AFTER: Duration = Duration::from_millis(1200);
 const LONGEST_URL: usize = 8192;
+const RELOAD_WAIT: Duration = Duration::from_millis(web_card::RELOAD_AFTER_MS);
 
 #[derive(Default)]
 pub(super) struct WebState {
     snapshots: Option<Snapshots>,
     live: Vec<Live>,
     due: Vec<(String, Instant)>,
+    reload_at: Option<Instant>,
+    asking: Vec<(String, u64)>,
+    sent: Vec<(String, u64)>,
 }
 
 struct Live {
@@ -27,6 +31,10 @@ fn on_screen(view: &canvas_render::View, r: Rect) -> Rect {
 fn body_of(card: Rect, s: f32) -> Rect {
     let head = (web_card::HEADER * s).min(card.h);
     Rect::new(card.x.round(), (card.y + head).round(), card.w.round(), (card.h - head).round())
+}
+
+fn head_in(console: &crate::consoles::Consoles, tab: u64) -> Option<egui::Rect> {
+    console.heads.get(&console.tab(tab)?.card).copied()
 }
 
 fn points(r: Rect, s: f32) -> egui::Rect {
@@ -111,7 +119,37 @@ impl App {
                     live: false,
                     follow_here: card.follow_here,
                     wanted: page.web.wanted == Some(card.id),
+                    device: card.device,
                 });
+                let handle = web_card::handle(page.id, card.id);
+                let head = self
+                    .web
+                    .sent
+                    .iter()
+                    .find(|(sent, _)| *sent == handle)
+                    .and_then(|(_, tab)| head_in(&self.ui.console, *tab));
+                if let Some(head) = head.filter(|_| i == self.active) {
+                    self.ui.web_trails.push([egui::pos2(at.right() / s, (at.y + at.h * 0.5) / s), head.center()]);
+                }
+            }
+            for (id, pin) in page.web.pins() {
+                let Some(card) = page.web.get(id) else { continue };
+                let b = on_screen(&view, card.rect());
+                let to = egui::pos2(b.x / s, (b.y + b.h * 0.5) / s);
+                let from = match pin {
+                    Pin::File(path) => page
+                        .ready()
+                        .and_then(|r| {
+                            Some(on_screen(&view, r.layout.nodes[r.layout.node_for_path(&r.repo, &path)?].rect))
+                        })
+                        .map(|a| egui::pos2(a.right() / s, (a.y + a.h * 0.5) / s)),
+                    Pin::Console(tab) => {
+                        head_in(&self.ui.console, tab).filter(|_| i == self.active).map(|head| head.center())
+                    }
+                };
+                if let Some(from) = from {
+                    self.ui.web_trails.push([from, to]);
+                }
             }
             for (parent, child) in page.web.trails() {
                 let (Some(a), Some(b)) = (page.web.get(parent), page.web.get(child)) else { continue };
@@ -175,12 +213,141 @@ impl App {
                 self.snap(&handle);
             }
         }
-        if let Some(next) = self.web.due.iter().map(|(_, at)| *at).min() {
+        if self.web.reload_at.is_some_and(|at| now >= at) {
+            self.web_reload();
+        }
+        let next = self.web.due.iter().map(|(_, at)| *at).chain(self.web.reload_at).min();
+        if let Some(next) = next {
             self.next_repaint = Some(self.next_repaint.map_or(next, |was| was.min(next)));
         }
         if fresh {
             self.request_redraw();
         }
+    }
+
+    pub(super) fn web_changed(&mut self, files: &[PathBuf]) {
+        let wanted = self.pages.iter().any(|page| page.web.has_preview());
+        if wanted && files.iter().any(|file| web_card::reloads_for(file)) {
+            self.web.reload_at = Some(Instant::now() + RELOAD_WAIT);
+            self.request_redraw();
+        }
+    }
+
+    fn web_reload(&mut self) {
+        let mut waiting = false;
+        let mut now = Vec::new();
+        for page in &self.pages {
+            for card in page.web.cards.iter().filter(|card| card.device.is_some()) {
+                let quiet = match card.pin {
+                    Some(Pin::Console(tab)) => self
+                        .ui
+                        .console
+                        .tab(tab)
+                        .and_then(|tab| tab.term.as_ref())
+                        .is_none_or(|term| term.quiet_for(RELOAD_WAIT)),
+                    _ => true,
+                };
+                match quiet {
+                    true => now.push(web_card::handle(page.id, card.id)),
+                    false => waiting = true,
+                }
+            }
+        }
+        for handle in now {
+            log::info!("a preview reloads after a change: {handle}");
+            self.webviews.web_go(&handle, WebGo::Reload);
+        }
+        self.web.reload_at = waiting.then(|| Instant::now() + RELOAD_WAIT);
+    }
+
+    fn assistants(&self) -> Vec<(u64, String)> {
+        let found = self.ui.console.tabs.iter().filter(|tab| !tab.ended());
+        let found = found
+            .filter(|tab| tab.term.as_ref().and_then(|term| term.command()).and_then(web_card::assistant_of).is_some());
+        found.map(|tab| (tab.id, tab.title())).collect()
+    }
+
+    fn world_size(&self, size: [f32; 2]) -> [f32; 2] {
+        let zoom = self.pages.get(self.active).map_or(1.0, |page| page.camera.view(self.viewport()).zoom);
+        let s = self.scale();
+        [size[0] * s / zoom, size[1] * s / zoom]
+    }
+
+    fn open_docs(&mut self, path: &str, url: &str) {
+        let clear = self.clear();
+        let [w, h] = self.world_size([clear.w * 0.5, clear.h * 0.7]);
+        let Some(page) = self.pages.get_mut(self.active) else { return };
+        let pin = Pin::File(path.to_string());
+        if let Some(id) = page.web.find_pinned(&pin, url) {
+            return self.want_web(self.active, id);
+        }
+        let anchor = page.ready().and_then(|r| Some(r.layout.nodes[r.layout.node_for_path(&r.repo, path)?].rect));
+        let Some(anchor) = anchor else { return };
+        let at = web_card::pinned_place(&anchor, [w, h], &page.web.pinned_rects(&pin));
+        let Some(id) = page.web.open_pinned(url, at, pin, None) else { return };
+        log::info!("docs open as card {id}: {}", web_card::plain(url, web_card::URL_CHARS));
+        self.want_web(self.active, id);
+    }
+
+    pub(super) fn console_preview(&mut self, tab: u64) {
+        let local = self.ui.console.tab(tab).and_then(|tab| tab.term.as_ref()).and_then(|term| term.local);
+        let Some(url) = local.map(|local| local.url()) else {
+            return self.ext.notice(ext::Level::Info, "web", "No local address was printed in that console yet.");
+        };
+        let (vp, clear) = (self.viewport(), self.clear());
+        let [w, h] = self.world_size(Device::default().size());
+        let Some(page) = self.pages.get_mut(self.active) else {
+            return self.ext.notice(ext::Level::Info, "web", "Open a folder first: a preview is a card on its canvas.");
+        };
+        let pin = Pin::Console(tab);
+        if let Some(id) = page.web.find_pinned(&pin, &url) {
+            return self.want_web(self.active, id);
+        }
+        let center = page.camera.view(vp).to_world(clear.center());
+        let at = Rect::new(center[0] - w * 0.5, center[1] - h * 0.5, w, h);
+        let Some(id) = page.web.open_pinned(&url, at, pin, Some(Device::default())) else { return };
+        log::info!("a preview opens as card {id}: {url}");
+        self.want_web(self.active, id);
+    }
+
+    fn web_send(&mut self, i: usize, id: u64, tab: u64) {
+        let Some(handle) = self.web_handle(i, id) else { return };
+        if !self.webviews.is_web(&handle) {
+            let why = "The page text is read from the live page: click the card to show it live first.";
+            return self.ext.notice(ext::Level::Info, "web", why);
+        }
+        if !self.assistants().iter().any(|(at, _)| *at == tab) {
+            let why = "That console is not running Claude or Codex any more.";
+            return self.ext.notice(ext::Level::Info, "web", why);
+        }
+        self.web.asking.retain(|(asking, _)| *asking != handle);
+        self.web.asking.push((handle.clone(), tab));
+        self.webviews.web_text(&handle);
+    }
+
+    fn web_text_arrived(&mut self, handle: &str, i: usize, id: u64, text: &str) {
+        let Some(at) = self.web.asking.iter().position(|(asking, _)| asking == handle) else { return };
+        let (_, tab) = self.web.asking.remove(at);
+        let url = self.pages[i].web.get(id).map(|card| card.url.clone()).unwrap_or_default();
+        if text.trim().is_empty() {
+            return self.ext.notice(ext::Level::Info, "web", "The page has no text to send.");
+        }
+        let ready = self.assistants().iter().any(|(at, _)| *at == tab);
+        let message = web_card::for_assistant(&url, text);
+        let sent = ready
+            && self.ui.console.tab_mut(tab).and_then(|tab| tab.term.as_mut()).is_some_and(|term| term.paste(&message));
+        if !sent {
+            let why = "The assistant is not ready for pasted text yet. Wait until it shows its prompt and try again.";
+            return self.ext.notice(ext::Level::Warn, "web", why);
+        }
+        log::info!("the text of a web page was pasted into an assistant: {} bytes", message.len());
+        self.web.sent.retain(|(sent, _)| sent != handle);
+        self.web.sent.push((handle.to_string(), tab));
+        self.ext.notice(
+            ext::Level::Info,
+            "web",
+            "The page text was pasted into the assistant. Press Enter there to send it.",
+        );
     }
 
     fn snap(&mut self, handle: &str) {
@@ -233,6 +400,10 @@ impl App {
                     self.web.due.retain(|(due, _)| *due != handle);
                     self.web.due.push((handle, Instant::now() + CAPTURE_AFTER));
                 }
+                WebEvent::Text(text) => {
+                    self.web_text_arrived(&handle, i, id, &text);
+                    continue;
+                }
                 WebEvent::Opens(url) => {
                     if url.len() > LONGEST_URL {
                         continue;
@@ -275,17 +446,19 @@ impl App {
         let Some(handle) = self.web_handle(i, id) else { return };
         let Some(card) = self.pages[i].web.get(id) else { return };
         let live = self.web.live.iter().any(|live| live.handle == handle);
+        let assistants = self.assistants();
         let s = self.scale();
         self.ui.card_menu = Some(ui::CardMenu {
             at: egui::Pos2::new(point[0] / s, point[1] / s),
             folder: None,
-            on: ui::MenuOn::Web { page: i, id, follow_here: card.follow_here, live },
+            on: ui::MenuOn::Web { page: i, id, follow_here: card.follow_here, live, assistants },
             line: None,
             staged: false,
             unstaged: false,
             untracked: false,
             place: None,
             nothing_open: false,
+            docs: None,
         });
         self.request_redraw();
     }
@@ -322,6 +495,8 @@ impl App {
             self.webviews.close(&handle);
             self.web.live.retain(|live| live.handle != handle);
             self.web.due.retain(|(due, _)| *due != handle);
+            self.web.asking.retain(|(asking, _)| *asking != handle);
+            self.web.sent.retain(|(sent, _)| *sent != handle);
         }
         self.session_dirty = true;
     }
@@ -363,6 +538,9 @@ impl App {
             WebOp::Go(i, id, go) => {
                 if let Some(handle) = self.web_handle(i, id) {
                     self.webviews.web_go(&handle, go);
+                    if go == WebGo::Reload && !self.webviews.is_web(&handle) {
+                        self.want_web(i, id);
+                    }
                 }
             }
             WebOp::FollowHere(i, id, on) => {
@@ -390,6 +568,18 @@ impl App {
                 self.close_web(i, gone);
             }
             WebOp::Menu(i, id) => self.open_web_menu(i, id, self.cursor),
+            WebOp::Docs(path, url) => self.open_docs(&path, &url),
+            WebOp::Send(i, id, tab) => self.web_send(i, id, tab),
+            WebOp::Device(i, id, device) => {
+                let [w, h] = self.world_size(device.size());
+                let Some(card) = self.pages.get_mut(i).and_then(|page| page.web.get_mut(id)) else { return };
+                if card.device.is_some() {
+                    let r = card.rect();
+                    card.device = Some(device);
+                    card.set_rect(Rect::new(r.x, r.y, w, h));
+                    self.session_dirty = true;
+                }
+            }
             WebOp::Trail(trail, at) => {
                 let Some((i, id)) = at.or_else(|| self.current_web()) else {
                     return self.ext.notice(ext::Level::Info, "web", "No web page card is in focus: click one first.");
@@ -450,6 +640,13 @@ impl App {
                             web_card::plain(&card.url, web_card::URL_CHARS),
                             card.label(),
                         );
+                        let pin = match &card.pin {
+                            Some(Pin::File(path)) => format!("file {path}"),
+                            Some(Pin::Console(tab)) => format!("console {tab}"),
+                            None => "none".to_string(),
+                        };
+                        let device = card.device.map_or("none", Device::name);
+                        log::info!("script: web pin of card {} is {pin} device {device}", card.id);
                     }
                 }
             }
@@ -473,6 +670,50 @@ impl App {
                 if let Some((i, id)) = self.current_web() {
                     self.web_op(WebOp::FollowHere(i, id, rest == "on"));
                 }
+            }
+            "docs" => {
+                let mut words = rest.rsplitn(3, ' ');
+                let (col, line, path) = (words.next(), words.next(), words.next());
+                let parse = |word: Option<&str>| word.and_then(|word| word.parse::<usize>().ok());
+                let found = (|| {
+                    let (line, col, path) = (parse(line)?, parse(col)?, path?.trim());
+                    let r = self.pages.get(self.active)?.ready()?;
+                    let f = &r.repo.files[r.repo.file_index(path)?];
+                    let docs = crate::docs::in_manifest(&f.name, f.text(), line)
+                        .or_else(|| crate::docs::at(&f.name, f.line(line), col))?;
+                    Some((path.to_string(), docs))
+                })();
+                match found {
+                    Some((path, docs)) => {
+                        log::info!("script: web docs {} -> {}", docs.label, docs.url);
+                        self.open_docs(&path, &docs.url);
+                    }
+                    None => log::warn!("script: web docs {rest}: nothing to open"),
+                }
+            }
+            "preview" => {
+                let tab = rest.parse().ok().or(self.ui.console.current);
+                match tab {
+                    Some(tab) => self.console_preview(tab),
+                    None => log::warn!("script: web preview: no console"),
+                }
+            }
+            "device" => {
+                let (Some(device), Some((i, id))) = (Device::parse(rest), self.current_web()) else {
+                    return log::warn!("script: web device {rest}: no preview card in focus");
+                };
+                self.web_op(WebOp::Device(i, id, device));
+            }
+            "reload" => {
+                if let Some((i, id)) = self.current_web() {
+                    self.web_op(WebOp::Go(i, id, WebGo::Reload));
+                }
+            }
+            "send" => {
+                let (Some((i, id)), Some((tab, _))) = (self.current_web(), self.assistants().first().cloned()) else {
+                    return log::warn!("script: web send: no card in focus or no assistant console");
+                };
+                self.web_send(i, id, tab);
             }
             "fit" => self.web_op(WebOp::Trail(Trail::Fit, None)),
             "tidy" => self.web_op(WebOp::Trail(Trail::Tidy, None)),

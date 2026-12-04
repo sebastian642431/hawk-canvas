@@ -2,6 +2,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind
 
 use super::{pal, Action, UiState};
 use crate::icons;
+use crate::web_card::Device;
 use crate::webview::WebGo;
 
 const GRIP: f32 = 14.0;
@@ -28,6 +29,9 @@ pub enum WebOp {
     Outside(usize, u64),
     Close(usize, u64),
     Menu(usize, u64),
+    Docs(String, String),
+    Device(usize, u64, Device),
+    Send(usize, u64, u64),
     Trail(Trail, Option<(usize, u64)>),
 }
 
@@ -42,6 +46,7 @@ pub struct ShownWeb {
     pub live: bool,
     pub follow_here: bool,
     pub wanted: bool,
+    pub device: Option<Device>,
 }
 
 fn glyph(name: &str, or: &'static str) -> &'static str {
@@ -116,8 +121,10 @@ fn one(ui: &egui::Ui, painter: &egui::Painter, st: &mut UiState, card: &ShownWeb
         };
         buttons.push((pin, tip, Some(WebOp::FollowHere(page, id, !card.follow_here)), card.follow_here));
     }
-    if rect.width() >= 300.0 && card.live {
+    if rect.width() >= 300.0 && (card.live || card.device.is_some()) {
         buttons.push((glyph("refresh", icons::REFRESH_CW), "Reload", Some(WebOp::Go(page, id, WebGo::Reload)), false));
+    }
+    if rect.width() >= 300.0 && card.live {
         buttons.push((
             glyph("arrow-right", icons::ARROW_RIGHT),
             "Forward",
@@ -125,6 +132,16 @@ fn one(ui: &egui::Ui, painter: &egui::Painter, st: &mut UiState, card: &ShownWeb
             false,
         ));
         buttons.push((glyph("arrow-left", icons::ARROW_LEFT), "Back", Some(WebOp::Go(page, id, WebGo::Back)), false));
+    }
+    if let Some(now) = card.device.filter(|_| rect.width() >= 340.0) {
+        for device in Device::ALL.into_iter().rev() {
+            let (icon, tip) = match device {
+                Device::Phone => (glyph("device-mobile", "P"), "Phone size"),
+                Device::Tablet => (glyph("symbol-misc", "T"), "Tablet size"),
+                Device::Desktop => (glyph("device-desktop", "D"), "Desktop size"),
+            };
+            buttons.push((icon, tip, Some(WebOp::Device(page, id, device)), device == now));
+        }
     }
     let mut right = head.right() - 4.0;
     for (icon, tip, op, on) in buttons {
