@@ -4131,3 +4131,9 @@ line numbers, pending draining to idle, theme switch, grammar paint, file edits
 while zoomed at Lines LOD). The shaped-count field is cumulative within a window
 frame, so a caller summing per-pane snapshots will overcount. Benchmark 10 KB/1 MB/
 10 MB long lines at the start and far right, then edit and switch files.
+## Test helpers spawn console programs without a window
+Every console program a test starts (git in the git.rs test repos, cmd mklink in the
+extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
+run from an agent or an IDE, so a child without the flag gets a brand-new console, which
+Windows hands to Windows Terminal: each spawn opened an empty terminal window on the
+user's screen. Production spawns of console programs already set the flag.
