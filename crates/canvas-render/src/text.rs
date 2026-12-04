@@ -485,9 +485,22 @@ impl TextLayer {
         self.chunks.retain(|k, _| k.page != page || k.file != file || !chunks.contains(&k.chunk));
     }
 
+    pub fn drop_file(&mut self, page: u32, file: u32) {
+        self.drop_file_chunks(page, file, 0..u32::MAX);
+    }
+
+    pub fn drop_file_chunks(&mut self, page: u32, file: u32, chunks: std::ops::Range<u32>) {
+        drop_file_keys(&mut self.chunks, page, file, &chunks);
+        drop_file_keys(&mut self.numbers, page, file, &chunks);
+    }
+
     pub fn cached_chunks(&self) -> usize {
         self.chunks.len()
     }
+}
+
+fn drop_file_keys<V>(map: &mut HashMap<ChunkKey, V>, page: u32, file: u32, chunks: &std::ops::Range<u32>) {
+    map.retain(|k, _| k.page != page || k.file != file || !chunks.contains(&k.chunk));
 }
 
 fn finish_text_frame(frame: &mut u64) -> bool {
@@ -498,6 +511,22 @@ fn finish_text_frame(frame: &mut u64) -> bool {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_file_keeps_what_other_files_and_pages_shaped() {
+        let key = |page, file, chunk| ChunkKey { page, file, chunk };
+        let mut map: HashMap<ChunkKey, ()> =
+            [key(1, 7, 0), key(1, 7, 3), key(1, 8, 0), key(2, 7, 0), key(u32::MAX, u32::MAX, 0)]
+                .into_iter()
+                .map(|k| (k, ()))
+                .collect();
+        drop_file_keys(&mut map, 1, 7, &(2..u32::MAX));
+        assert!(map.contains_key(&key(1, 7, 0)) && !map.contains_key(&key(1, 7, 3)));
+        drop_file_keys(&mut map, 1, 7, &(0..u32::MAX));
+        let mut left: Vec<ChunkKey> = map.into_keys().collect();
+        left.sort_by_key(|k| (k.page, k.file));
+        assert_eq!(left, vec![key(1, 8, 0), key(2, 7, 0), key(u32::MAX, u32::MAX, 0)]);
+    }
 
     #[test]
     fn panes_share_one_age_and_maintenance_runs_every_sixty_frames() {

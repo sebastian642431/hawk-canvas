@@ -97,6 +97,45 @@ fn main() {
         same(&repo, &layout, &found, check)
     );
 
+    let at = repo.files[pick].line_count() / 2;
+    let line = format!("{}x", repo.files[pick].line(at));
+    let t = Instant::now();
+    repo.splice_lines(pick, at, 1, &[line.as_str()], &opts).expect("spliced in");
+    let splice_ms = ms(t);
+    let t = Instant::now();
+    let moved = layout.resize_file(&repo, &filter, pick).expect("in place");
+    let laid_ms = ms(t);
+    let file = &repo.files[pick];
+    let t = Instant::now();
+    let done =
+        scan::analysed(file.rel_path.clone(), file.text().to_string(), file.line_starts().to_vec(), file.serial());
+    let worker_ms = ms(t);
+    let t = Instant::now();
+    repo.take_analysis(pick, done).expect("made for this text");
+    repo.reindex_symbols();
+    found.update_files(&repo, &one);
+    let index_ms = ms(t);
+    let placed: u32 = moved.iter().map(|r| r.end - r.start).sum();
+    println!(
+        "typing a character in place: lines {splice_ms:.3} ms + layout {laid_ms:.3} ms ({placed} boxes), off the keystroke: analysis on the worker {worker_ms:.2} ms, then symbols and imports {index_ms:.3} ms{}",
+        same(&repo, &layout, &found, check)
+    );
+
+    let body: String = (0..20_000).map(|i| format!("    let v{i} = compute({i}) + other_value;\n")).collect();
+    let big = format!("fn big() {{\n{body}}}\n");
+    repo.replace_source(pick, &big, &opts);
+    let typed = big.replacen("let v10000 ", "let v10000x ", 1);
+    let t = Instant::now();
+    repo.replace_source(pick, &typed, &opts);
+    let whole_ms = ms(t);
+    repo.replace_source(pick, &big, &opts);
+    let t = Instant::now();
+    repo.splice_lines(pick, 10_001, 1, &["    let v10000x = compute(10000) + other_value;"], &opts)
+        .expect("spliced in");
+    let splice_ms = ms(t);
+    assert_eq!(repo.files[pick].text(), &typed[..typed.len() - 1]);
+    println!("typing a character in a 20000-line file: the whole text again {whole_ms:.2} ms, the line spliced in {splice_ms:.3} ms");
+
     let t = Instant::now();
     repo.reload_file(pick, &opts);
     let reload_ms = ms(t);

@@ -461,6 +461,104 @@ impl Repo {
         self.set_file(index, build_file(rel, source, opts));
     }
 
+    pub fn splice_lines(
+        &mut self,
+        index: usize,
+        first: usize,
+        old_count: usize,
+        new: &[&str],
+        opts: &ScanOptions,
+    ) -> Option<syntax::Splice> {
+        let file = &mut self.files[index];
+        let total = file.line_count();
+        let new_total = (total + new.len()).checked_sub(old_count)?;
+        let refused = file.note.is_some()
+            || file.numbers.is_some()
+            || file.fold != 0
+            || first + old_count > total
+            || new_total == 0
+            || new_total > opts.max_lines
+            || new.iter().any(|line| line.starts_with('\u{feff}') || line.contains('\n'));
+        let loaded = file.loaded.get_mut().filter(|_| !refused)?;
+        let mut region = String::new();
+        let mut widths = 0usize;
+        let mut starts = Vec::with_capacity(new.len());
+        for line in new {
+            starts.push(region.len());
+            let mut col = 0usize;
+            for ch in line.chars() {
+                match ch {
+                    '\r' => {}
+                    '\t' => {
+                        let spaces = TAB_WIDTH - (col % TAB_WIDTH);
+                        region.extend(std::iter::repeat_n(' ', spaces));
+                        col += spaces;
+                    }
+                    c => {
+                        region.push(c);
+                        col += 1;
+                    }
+                }
+            }
+            widths = widths.max(col);
+            region.push('\n');
+        }
+        let before = loaded.bytes();
+        let end_of =
+            |line: usize, text: &String, starts: &[u32]| starts.get(line).map_or(text.len() + 1, |&s| s as usize);
+        let from = end_of(first, &loaded.text, &loaded.line_starts);
+        let to = end_of(first + old_count, &loaded.text, &loaded.line_starts);
+        let removed_widest = (first..first + old_count).any(|line| {
+            let (s, e) = (loaded.line_starts[line] as usize, end_of(line + 1, &loaded.text, &loaded.line_starts) - 1);
+            loaded.text[s..e].chars().count() >= file.max_cols as usize
+        });
+        let byte_delta = region.len() as i64 - (to - from) as i64;
+        loaded.text.push('\n');
+        loaded.text.replace_range(from..to, &region);
+        loaded.text.pop();
+        let moved = |s: &u32| (*s as i64 + byte_delta) as u32;
+        let tail: Vec<u32> = loaded.line_starts[first + old_count..].iter().map(moved).collect();
+        loaded.line_starts.truncate(first);
+        loaded.line_starts.extend(starts.iter().map(|&s| (from + s) as u32));
+        loaded.line_starts.extend(tail);
+        LOADED_BYTES.fetch_add(loaded.bytes(), Ordering::Relaxed);
+        LOADED_BYTES.fetch_sub(before, Ordering::Relaxed);
+        file.max_cols = match widths as u32 >= file.max_cols || !removed_widest {
+            true => file.max_cols.max(widths as u32),
+            false => (0..new_total)
+                .map(|line| {
+                    let s = loaded.line_starts[line] as usize;
+                    let e = end_of(line + 1, &loaded.text, &loaded.line_starts) - 1;
+                    loaded.text[s..e].chars().count() as u32
+                })
+                .max()
+                .unwrap_or(0),
+        };
+        let splice = syntax::Splice { first, old_count, new_count: new.len(), byte_delta };
+        file.analysis = syntax::respliced(&file.analysis, &loaded.text, &loaded.line_starts, file.lang, &splice);
+        (file.idents, file.threes, file.root, file.lines) = (Box::default(), Box::default(), None, new_total as u32);
+        file.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.total_lines = self.total_lines + new_total - total;
+        if let Some(kept) = self.kept_deps.get_mut(index) {
+            *kept = None;
+        }
+        Some(splice)
+    }
+
+    pub fn take_analysis(&mut self, index: usize, mut done: SourceFile) -> Option<Vec<u32>> {
+        let now = self.files.get_mut(index)?;
+        if now.serial != done.serial || now.lines != done.lines || now.rel_path != done.rel_path || now.note.is_some() {
+            return None;
+        }
+        let flags = (&now.analysis.chunk_in_comment, &done.analysis.chunk_in_comment);
+        let changed = (0..flags.1.len()).filter(|&c| flags.0.get(c) != flags.1.get(c)).map(|c| c as u32).collect();
+        done.analysis.painted = now.analysis.painted.take();
+        done.loaded = std::mem::take(&mut now.loaded);
+        (done.max_cols, done.stamp) = (now.max_cols, now.stamp);
+        self.set_file(index, done);
+        Some(changed)
+    }
+
     pub fn replace_shown(
         &mut self,
         index: usize,
@@ -719,6 +817,16 @@ pub(crate) fn build_file(rel_path: String, raw: &str, opts: &ScanOptions) -> Sou
     file.keep_names(&text);
     file.lines = line_starts.len() as u32;
     file.loaded = OnceLock::from(Loaded::new(text, line_starts));
+    file
+}
+
+pub fn analysed(rel_path: String, text: String, line_starts: Vec<u32>, serial: u64) -> SourceFile {
+    let lang = Lang::from_path(&rel_path);
+    let analysis = syntax::analyze(&text, &line_starts, lang, crate::symbols::Dialect::from_path(&rel_path));
+    let mut file = SourceFile::with_text(rel_path, String::new(), Vec::new(), 0);
+    file.analysis = analysis;
+    file.keep_names(&text);
+    (file.lines, file.serial) = (line_starts.len() as u32, serial);
     file
 }
 
@@ -1001,5 +1109,80 @@ mod tests {
         repo.replace_source(at, "only this\nand this", &ScanOptions::default());
         assert_eq!(repo.trim_text(0), repo.trim_text(0), "nothing left to let go");
         assert_eq!(repo.files[at].line(1), "and this", "text given by hand is all there is: it stays");
+    }
+
+    fn lone(rel: &str, lines: &[String]) -> Repo {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("no such folder");
+        let mut repo = scan(&root, &ScanOptions::default(), None);
+        repo.files = vec![build_file(rel.into(), &lines.join("\n"), &ScanOptions::default())];
+        (repo.total_lines, repo.kept_deps) = (repo.files[0].line_count(), vec![None]);
+        repo
+    }
+
+    fn same_as_rebuilt(repo: &Repo, lines: &[String], exact: bool) {
+        let whole = build_file("a.rs".into(), &lines.join("\n"), &ScanOptions::default());
+        let file = &repo.files[0];
+        assert_eq!((file.text(), file.line_starts()), (whole.text(), whole.line_starts()));
+        assert_eq!((file.max_cols, file.line_count()), (whole.max_cols, whole.line_count()));
+        assert_eq!(repo.total_lines, whole.line_count());
+        if exact {
+            assert_eq!(file.analysis.blocks, whole.analysis.blocks);
+            assert_eq!(file.analysis.chunk_in_comment, whole.analysis.chunk_in_comment);
+        }
+        assert_eq!(file.analysis.blocks.len(), whole.analysis.blocks.len());
+        assert_eq!(file.analysis.chunk_in_comment.len(), whole.analysis.chunk_in_comment.len());
+    }
+
+    #[test]
+    fn spliced_lines_end_up_as_a_whole_rebuild_would() {
+        let mut lines: Vec<String> = (0..400)
+            .map(|i| match i {
+                120 => "/* opens here".to_string(),
+                140 => "   closes here */".to_string(),
+                i if i % 10 == 0 => format!("fn f{i}() {{"),
+                i if i % 10 == 9 => "}".to_string(),
+                i => format!("\tlet v{i} = \"{i}\";\r"),
+            })
+            .collect();
+        let mut repo = lone("a.rs", &lines);
+        let last = lines.len() - 1;
+        let edits: [(usize, usize, Vec<&str>); 6] = [
+            (200, 1, vec!["\tlet typed = 1;"]),
+            (5, 0, vec!["fn new() {", "\t\tlet wider_than_anything_else_in_this_file_by_far = 0;", "}"]),
+            (8, 3, vec![]),
+            (130, 1, vec!["*/ let x = 2; /*"]),
+            (0, 1, vec!["// first"]),
+            (last, 1, vec!["}", "fn last() {}"]),
+        ];
+        for (first, old, new) in edits {
+            let serial = repo.files[0].serial();
+            assert!(repo.splice_lines(0, first, old, &new, &ScanOptions::default()).is_some());
+            assert_ne!(repo.files[0].serial(), serial);
+            lines.splice(first..first + old, new.iter().map(|l| l.to_string()));
+            same_as_rebuilt(&repo, &lines, old == new.len());
+            let file = &repo.files[0];
+            let done = analysed("a.rs".into(), file.text().to_string(), file.line_starts().to_vec(), file.serial());
+            assert!(repo.take_analysis(0, done).is_some());
+            same_as_rebuilt(&repo, &lines, true);
+            let whole = build_file("a.rs".into(), &lines.join("\n"), &ScanOptions::default());
+            assert_eq!(repo.files[0].analysis.symbols, whole.analysis.symbols);
+            assert_eq!(&*repo.files[0].names, &*whole.names);
+        }
+        assert_eq!(repo.reindex_symbols(), vec![0]);
+    }
+
+    #[test]
+    fn a_splice_it_cannot_follow_is_refused_and_late_analysis_is_ignored() {
+        let lines: Vec<String> = vec!["fn a() {}".into(), "fn b() {}".into()];
+        let mut repo = lone("a.rs", &lines);
+        let opts = ScanOptions::default();
+        assert!(repo.splice_lines(0, 1, 2, &["x"], &opts).is_none(), "past the end");
+        assert!(repo.splice_lines(0, 0, 2, &[], &opts).is_none(), "nothing left");
+        assert!(repo.splice_lines(0, 0, 1, &["\u{feff}x"], &opts).is_none(), "a byte order mark");
+        let file = &repo.files[0];
+        let old = analysed("a.rs".into(), file.text().into(), file.line_starts().to_vec(), file.serial());
+        assert!(repo.splice_lines(0, 1, 1, &["fn c() {}"], &opts).is_some());
+        assert!(repo.take_analysis(0, old).is_none(), "made for the text before the edit");
+        assert_eq!(repo.files[0].line(1), "fn c() {}");
     }
 }

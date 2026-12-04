@@ -79,6 +79,12 @@ impl Ready {
     }
 }
 
+pub struct Shown {
+    pub index: usize,
+    pub chunks: Option<std::ops::Range<u32>>,
+    pub same: Option<(u64, usize, usize)>,
+}
+
 pub enum PageState {
     Waiting,
     Loading { progress: Arc<ScanProgress>, rx: Receiver<Loaded>, started: Instant },
@@ -1116,15 +1122,59 @@ impl Page {
     }
 
     pub fn show_edit(&mut self, rel_path: &str, why: &str, gpu: &Gpu, filters: &RelFilters) {
+        self.show_change(rel_path, why, gpu, filters, false);
+    }
+
+    pub fn show_typed(&mut self, rel_path: &str, gpu: &Gpu, filters: &RelFilters) -> Option<Shown> {
+        self.show_change(rel_path, "typed", gpu, filters, true)
+    }
+
+    fn show_change(
+        &mut self,
+        rel_path: &str,
+        why: &str,
+        gpu: &Gpu,
+        filters: &RelFilters,
+        lines: bool,
+    ) -> Option<Shown> {
         let started = Instant::now();
         if self.diffs.remove(rel_path).is_some() {
             self.diff_stale = true;
         }
-        let Some(source) = self.editors.get(rel_path).map(|e| e.display_source()) else { return };
-        let PageState::Ready(r) = &mut self.state else { return };
-        let Some(index) = r.repo.file_index(rel_path) else { return };
-        r.repo.replace_source(index, &source, &ScanOptions::default());
-        r.tokens.forget_file(index);
+        let editor = self.editors.get_mut(rel_path)?;
+        let touched = editor.take_touched();
+        let PageState::Ready(r) = &mut self.state else { return None };
+        let index = r.repo.file_index(rel_path)?;
+        let was = r.repo.files[index].serial();
+        let opts = ScanOptions::default();
+        let spliced = touched.filter(|_| lines && editor.shown == was).and_then(|t| {
+            let old_total = (editor.line_count() + t.old_count).checked_sub(t.new_count)?;
+            let popped = old_total.checked_sub(r.repo.files[index].line_count()).filter(|&p| p <= 1)?;
+            let at_end = old_total == t.first + t.old_count;
+            if at_end && (popped == 1 || editor.line(editor.line_count() - 1).is_empty()) {
+                return None;
+            }
+            r.repo.splice_lines(index, t.first, t.old_count, &editor.lines(t.first..t.first + t.new_count), &opts)
+        });
+        let shown = match spliced {
+            Some(splice) => {
+                r.tokens.carry(index, &r.repo.files[index], was, &splice);
+                let from = (splice.first / canvas_core::CHUNK_LINES) as u32;
+                let to = match splice.old_count == splice.new_count {
+                    true => (splice.first + splice.new_count).max(splice.first + 1).div_ceil(canvas_core::CHUNK_LINES)
+                        as u32,
+                    false => u32::MAX,
+                };
+                let same = (was, splice.first, r.repo.files[index].line_count() - splice.first - splice.new_count);
+                Shown { index, chunks: Some(from..to), same: Some(same) }
+            }
+            None => {
+                r.repo.replace_source(index, &editor.display_source(), &opts);
+                r.tokens.forget_file(index);
+                Shown { index, chunks: None, same: None }
+            }
+        };
+        editor.shown = r.repo.files[index].serial();
         if !self.selections.is_empty() {
             self.selections.clear();
             self.want_exact.clear();
@@ -1133,6 +1183,7 @@ impl Page {
         self.search = None;
         self.grep.touched(rel_path);
         self.card_changed(index, rel_path, why, started, gpu, filters, "");
+        Some(shown)
     }
 
     pub fn edited_wrap(&self) -> Option<Arc<canvas_core::Wrap>> {

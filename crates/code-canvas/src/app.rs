@@ -208,6 +208,7 @@ struct Drag {
 pub struct App {
     gfx: Option<Gfx>,
     grammars: crate::grammars::Grammars,
+    analyser: crate::analyser::Analyser,
     pages: Vec<Page>,
     active: usize,
     next_id: u32,
@@ -241,6 +242,7 @@ pub struct App {
     next_repaint: Option<Instant>,
     occluded: bool,
     frames_drawn: u32,
+    slowest_frame: f32,
     last_tick: Instant,
     progress_seen: u64,
     churn: crate::churn::Churn,
@@ -411,6 +413,7 @@ impl App {
             next_repaint: None,
             occluded: false,
             frames_drawn: 0,
+            slowest_frame: 0.0,
             last_tick: Instant::now(),
             progress_seen: 0,
             churn: Default::default(),
@@ -424,6 +427,7 @@ impl App {
             ext,
             symbols_stale: None,
             grammars: Default::default(),
+            analyser: Default::default(),
             unsent_edit: HashMap::new(),
             typed: None,
             heads: HashMap::new(),
@@ -2019,19 +2023,27 @@ impl App {
     fn after_edit(&mut self) {
         let Some(page) = self.pages.get_mut(self.active) else { return };
         let Some(rel) = page.editing.clone() else { return };
-        if let Some(g) = self.gfx.as_mut() {
-            g.renderer.text.drop_page(page.id);
-            page.show_edit(&rel, "typed", &g.gpu(), &self.ui.filters);
-        }
         let id = page.id;
-        if let Some(r) = page.ready_mut() {
-            if let Some(index) = r.repo.file_index(&rel) {
-                let serial = self.grammars.ask(id, index, &r.repo.files[index], true);
-                let painted = serial.and_then(|serial| self.grammars.wait(id, index, serial));
-                if let (Some(painted), Some(g)) = (painted, self.gfx.as_ref()) {
-                    r.paint(index, painted, &g.gpu());
+        let shown = match self.gfx.as_mut() {
+            Some(g) => {
+                let shown = page.show_typed(&rel, &g.gpu(), &self.ui.filters);
+                if let Some(shown) = &shown {
+                    match shown.chunks.clone().filter(|_| page.edited_wrap().is_none()) {
+                        Some(chunks) => g.renderer.text.drop_file_chunks(id, shown.index as u32, chunks),
+                        None => g.renderer.text.drop_file(id, shown.index as u32),
+                    }
                 }
+                shown
             }
+            None => None,
+        };
+        if let (Some(shown), Some(r)) = (shown, page.ready()) {
+            let file = &r.repo.files[shown.index];
+            match shown.same {
+                Some(same) => self.grammars.ask_after_edit(id, shown.index, file, same),
+                None => drop(self.grammars.ask(id, shown.index, file, true)),
+            }
+            self.analyser.ask(id, shown.index, file);
         }
         page.want_head(&rel);
         if crate::versions::is_manifest(rel.rsplit('/').next().unwrap_or(&rel)) {
@@ -2330,30 +2342,56 @@ impl App {
     }
 
     fn save_file(&mut self, index: usize, rel: &str, format: bool) -> bool {
-        let Some(page) = self.pages.get_mut(index) else { return false };
-        let path = page.root.join(rel);
-        let Some(editor) = page.editors.get_mut(rel).filter(|editor| editor.dirty) else { return false };
-        if let Err(e) = self.watcher.write(&path, editor.text()) {
+        let Some((path, text)) = self.to_write(index, rel) else { return false };
+        let written = crate::files::write_atomic(&path, text.as_bytes());
+        let saved = self.wrote(index, rel, &path, &text, written, format);
+        if let Some(page) = self.pages.get_mut(index).filter(|_| saved) {
+            page.refresh_git();
+        }
+        saved
+    }
+
+    fn to_write(&self, index: usize, rel: &str) -> Option<(PathBuf, String)> {
+        let page = self.pages.get(index)?;
+        let editor = page.editors.get(rel).filter(|editor| editor.dirty)?;
+        Some((page.root.join(rel), editor.text()))
+    }
+
+    fn wrote(
+        &mut self,
+        index: usize,
+        rel: &str,
+        path: &Path,
+        text: &str,
+        written: std::io::Result<()>,
+        format: bool,
+    ) -> bool {
+        if let Err(e) = written {
             log::error!("cannot save {}: {e}", path.display());
             self.ext.notice(ext::Level::Error, "Files", format!("{} could not be saved: {e}", path.display()));
             return false;
         }
-        editor.mark_saved();
-        self.unsent_edit.remove(&path);
+        self.watcher.wrote(path, text.as_bytes());
+        let Some(page) = self.pages.get_mut(index) else { return false };
+        if let Some(editor) = page.editors.get_mut(rel) {
+            editor.mark_saved();
+        }
+        self.unsent_edit.remove(path);
         self.changed_under.remove(&(page.id, rel.to_string()));
         self.merged_in.remove(&(page.id, rel.to_string()));
         log::info!("saved {}", path.display());
         if let (Some(folder), Some(session)) = (page.shared, self.sharing.session.as_mut()) {
             session.saved(folder, rel, format);
         }
-        self.ext.file_changed(&path);
+        self.ext.file_changed(path);
         if let Some(g) = self.gfx.as_mut() {
-            g.renderer.text.drop_page(page.id);
+            if let Some(file) = page.ready().and_then(|r| r.repo.file_index(rel)) {
+                g.renderer.text.drop_file(page.id, file as u32);
+            }
             page.reload_file(rel, "saved", &g.gpu(), &self.ui.filters);
         }
-        page.refresh_git();
         if format {
-            self.ext.format_on_save(&path);
+            self.ext.format_on_save(path);
         }
         true
     }
@@ -2371,8 +2409,8 @@ impl App {
     }
 
     fn save_some(&mut self, files: Vec<(usize, String)>, format: bool, quietly: bool) {
-        let mut saved = false;
         let mut held: Option<(usize, String)> = None;
+        let mut writes = Vec::new();
         for (index, rel) in files {
             let own = self.pages.get(index).filter(|page| page.shared.is_none()).map(|page| page.id);
             if own.is_some_and(|id| self.changed_under.contains(&(id, rel.clone()))) {
@@ -2381,8 +2419,23 @@ impl App {
                 }
                 continue;
             }
-            saved |= self.save_file(index, &rel, format);
+            if let Some((path, text)) = self.to_write(index, &rel) {
+                writes.push((index, rel, path, text));
+            }
         }
+        let written = write_all(&writes);
+        let mut saved_in: Vec<usize> = Vec::new();
+        for ((index, rel, path, text), written) in writes.iter().zip(written) {
+            if self.wrote(*index, rel, path, text, written, format) && !saved_in.contains(index) {
+                saved_in.push(*index);
+            }
+        }
+        for &index in &saved_in {
+            if let Some(page) = self.pages.get_mut(index) {
+                page.refresh_git();
+            }
+        }
+        let saved = !saved_in.is_empty();
         if let Some((index, rel)) = held {
             self.ask_overwrite(index, &rel);
         }
@@ -2449,7 +2502,9 @@ impl App {
                 page.editing = None;
             }
             if let Some(g) = self.gfx.as_mut() {
-                g.renderer.text.drop_page(page.id);
+                if let Some(file) = page.ready().and_then(|r| r.repo.file_index(rel)) {
+                    g.renderer.text.drop_file(page.id, file as u32);
+                }
                 page.reload_file(rel, "read again", &g.gpu(), &self.ui.filters);
             }
         }
@@ -4609,7 +4664,11 @@ impl App {
         match step {
             Step::Wait(_) => {}
             Step::Fit => self.apply(Action::Fit),
-            Step::Frames => log::info!("frames: {} since the last frames step", std::mem::take(&mut self.frames_drawn)),
+            Step::Frames => {
+                let (frames, slowest) =
+                    (std::mem::take(&mut self.frames_drawn), std::mem::take(&mut self.slowest_frame));
+                log::info!("frames: {frames} since the last frames step, the slowest {slowest:.1} ms");
+            }
             Step::Locate => self.apply(Action::FrameSelection),
             Step::Goto(path) => self.apply(Action::FlyToPath(path)),
             Step::Search(text) => {
@@ -5458,6 +5517,7 @@ impl App {
         }
         self.console_cards();
         self.startup_asks();
+        self.take_edit_analysis();
         if let Some((_, at)) = self.zoom_rest.filter(|(since, _)| since.elapsed() > Duration::from_millis(180)) {
             self.zoom_rest = None;
             let vp = self.viewport();
@@ -5951,6 +6011,24 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn take_edit_analysis(&mut self) {
+        if self.grammars.fresh() {
+            self.request_redraw();
+        }
+        for done in self.analyser.take() {
+            let Some(page) = self.pages.iter_mut().find(|page| page.id == done.page) else { continue };
+            let PageState::Ready(r) = &mut page.state else { continue };
+            let Some(g) = self.gfx.as_mut() else { continue };
+            let Some(chunks) = r.repo.take_analysis(done.file, done.analysed) else { continue };
+            r.tokens.forget_chunks(done.file, &chunks);
+            g.renderer.text.drop_chunks(done.page, done.file as u32, &chunks);
+            let gpu = g.gpu();
+            r.gpu.blocks_changed(gpu.device, gpu.queue, &r.repo, &r.layout, done.file);
+            self.symbols_stale.get_or_insert_with(Instant::now);
+            self.request_redraw();
         }
     }
 
@@ -6522,6 +6600,7 @@ impl App {
 
         let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.frame_ms = self.frame_ms * 0.8 + (build_ms + render_ms) * 0.2;
+        self.slowest_frame = self.slowest_frame.max(build_ms + render_ms);
         g.window.pre_present_notify();
         let t_present = Instant::now();
         g.queue.present(frame);
@@ -6987,6 +7066,24 @@ impl ApplicationHandler for App {
             None => ControlFlow::Wait,
         });
     }
+}
+
+fn write_all(writes: &[(usize, String, PathBuf, String)]) -> Vec<std::io::Result<()>> {
+    let write = |part: &[(usize, String, PathBuf, String)]| -> Vec<std::io::Result<()>> {
+        part.iter().map(|(.., path, text)| crate::files::write_atomic(path, text.as_bytes())).collect()
+    };
+    if writes.len() < 2 {
+        return write(writes);
+    }
+    let per = writes.len().div_ceil(8);
+    std::thread::scope(|scope| {
+        let running: Vec<_> = writes.chunks(per).map(|part| (part.len(), scope.spawn(move || write(part)))).collect();
+        let joined = running.into_iter().map(|(n, running)| {
+            let stopped = || (0..n).map(|_| Err(std::io::Error::other("the write stopped"))).collect();
+            running.join().unwrap_or_else(|_| stopped())
+        });
+        joined.flatten().collect()
+    })
 }
 
 fn own_build() -> Option<(PathBuf, Option<std::time::SystemTime>, u64)> {
