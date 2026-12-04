@@ -2,12 +2,20 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 const KEPT: usize = 5000;
+const QUEUED: usize = 64;
+const POLL_BYTES: usize = 1 << 20;
+const POLL_TIME: Duration = Duration::from_millis(4);
+const CURSOR_ASK: &[u8] = b"\x1b[6n";
+const DEVICE_ASKS: [&[u8]; 2] = [b"\x1b[c", b"\x1b[0c"];
+const TAIL: usize = 3;
 pub const GIT_PAGE: &str = "https://git-scm.com/downloads";
 
 pub fn bash() -> Option<PathBuf> {
@@ -204,7 +212,9 @@ pub struct Launch {
 
 pub struct Terminal {
     parser: vt100::Parser<Dropped>,
-    writer: Box<dyn Write + Send>,
+    input: Sender<Vec<u8>>,
+    broken: Arc<AtomicBool>,
+    tail: Vec<u8>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     heard: Receiver<Vec<u8>>,
@@ -235,27 +245,30 @@ impl Terminal {
         for (name, value) in &launch.env {
             command.env(name, value);
         }
+        let job = new_job();
         let child = pair.slave.spawn_command(command).map_err(|e| e.to_string())?;
-        let job = tie(child.as_ref());
+        let job = tie(job, child.as_ref());
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-        let (said, heard) = mpsc::channel();
-        let read = move || {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut chunk) {
-                if n == 0 || said.send(chunk[..n].to_vec()).is_err() {
-                    break;
-                }
-                crate::ext::wake_ui();
-            }
-            crate::ext::wake_ui();
-        };
-        std::thread::Builder::new().name("console".into()).spawn(read).map_err(|e| e.to_string())?;
+        let (said, heard) = mpsc::sync_channel(QUEUED);
+        std::thread::Builder::new()
+            .name("console".into())
+            .spawn(move || pump(reader, said))
+            .map_err(|e| e.to_string())?;
+        let (input, typed) = mpsc::channel();
+        let broken = Arc::new(AtomicBool::new(false));
+        let failed = broken.clone();
+        std::thread::Builder::new()
+            .name("console-input".into())
+            .spawn(move || write_all(writer, typed, failed))
+            .map_err(|e| e.to_string())?;
         log::info!("console: {} in {}", launch.program.display(), dir.display());
         Ok(Terminal {
             parser: vt100::Parser::new_with_callbacks(whole(rows), whole(cols), KEPT, Dropped::default()),
-            writer,
+            input,
+            broken,
+            tail: Vec::new(),
             master: pair.master,
             child,
             heard,
@@ -325,17 +338,28 @@ impl Terminal {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         let (bottom, alternate) = (self.bottom(), self.screen().alternate_screen());
-        while let Ok(bytes) = self.heard.try_recv() {
-            self.parser.process(&bytes);
+        let mut tail = std::mem::take(&mut self.tail);
+        let mut asked = Vec::new();
+        let more = drain(&self.heard, &mut tail, POLL_BYTES, POLL_TIME, |bytes, asks| {
+            self.parser.process(bytes);
             changed = true;
-            let asks = |what: &[u8]| bytes.windows(what.len()).any(|part| part == what);
-            if asks(b"\x1b[6n") {
+            for _ in 0..asks.cursor {
                 let (row, col) = self.parser.screen().cursor_position();
-                self.answer(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+                asked.push(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
             }
-            if asks(b"\x1b[c") || asks(b"\x1b[0c") {
-                self.answer(b"\x1b[?1;2c");
+            if asks.device {
+                asked.push(b"\x1b[?1;2c".to_vec());
             }
+        });
+        self.tail = tail;
+        for reply in asked {
+            self.answer(&reply);
+        }
+        if more {
+            crate::ext::wake_ui();
+        }
+        if self.broken.load(Ordering::Relaxed) {
+            self.ended = true;
         }
         self.news |= changed;
         if changed && !self.screen().alternate_screen() {
@@ -415,7 +439,7 @@ impl Terminal {
     }
 
     fn answer(&mut self, bytes: &[u8]) {
-        if self.writer.write_all(bytes).and_then(|_| self.writer.flush()).is_err() {
+        if self.input.send(bytes.to_vec()).is_err() {
             self.ended = true;
         }
     }
@@ -706,13 +730,93 @@ impl Drop for Terminal {
 }
 
 #[cfg(windows)]
-fn tie(child: &(dyn Child + Send + Sync)) -> Option<crate::ext::host::job::Job> {
-    crate::ext::host::job::Job::tie(child.as_raw_handle()?)
+fn new_job() -> Option<crate::ext::host::job::Job> {
+    crate::ext::host::job::Job::empty()
 }
 
 #[cfg(not(windows))]
-fn tie(_child: &(dyn Child + Send + Sync)) -> Option<crate::ext::host::job::Job> {
+fn new_job() -> Option<crate::ext::host::job::Job> {
     None
+}
+
+#[cfg(windows)]
+fn tie(
+    job: Option<crate::ext::host::job::Job>,
+    child: &(dyn Child + Send + Sync),
+) -> Option<crate::ext::host::job::Job> {
+    job?.adopt(child.as_raw_handle()?)
+}
+
+#[cfg(not(windows))]
+fn tie(
+    _job: Option<crate::ext::host::job::Job>,
+    _child: &(dyn Child + Send + Sync),
+) -> Option<crate::ext::host::job::Job> {
+    None
+}
+
+/// Reads what the shell prints and hands it over, a bounded number of chunks ahead: when the console falls behind
+/// this waits, and the shell waits on the pipe.
+fn pump(mut reader: impl Read, said: SyncSender<Vec<u8>>) {
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 || said.send(chunk[..n].to_vec()).is_err() {
+            break;
+        }
+        crate::ext::wake_ui();
+    }
+    crate::ext::wake_ui();
+}
+
+/// Owns the shell's input so the UI never waits on a full pipe; ends when the console is dropped.
+fn write_all(mut writer: impl Write, typed: Receiver<Vec<u8>>, broken: Arc<AtomicBool>) {
+    while let Ok(bytes) = typed.recv() {
+        if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
+            broken.store(true, Ordering::Relaxed);
+            crate::ext::wake_ui();
+            break;
+        }
+    }
+}
+
+/// What a chunk asked of the terminal.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Asks {
+    cursor: usize,
+    device: bool,
+}
+
+/// Looks for the questions in `chunk`, also when one began at the end of the one before (`tail`, kept for the next).
+fn asks(tail: &mut Vec<u8>, chunk: &[u8]) -> Asks {
+    let before = tail.len();
+    tail.extend_from_slice(chunk);
+    let seen = |what: &[u8]| {
+        tail.windows(what.len()).enumerate().filter(|(at, part)| *part == what && at + what.len() > before).count()
+    };
+    let found = Asks { cursor: seen(CURSOR_ASK), device: DEVICE_ASKS.iter().any(|what| seen(what) > 0) };
+    let keep = tail.len().saturating_sub(TAIL);
+    tail.drain(..keep);
+    found
+}
+
+/// Gives `each` the chunks that are waiting until `bytes` or `time` is spent; tells whether any may be left.
+fn drain(
+    heard: &Receiver<Vec<u8>>,
+    tail: &mut Vec<u8>,
+    bytes: usize,
+    time: Duration,
+    mut each: impl FnMut(&[u8], Asks),
+) -> bool {
+    let (start, mut used) = (Instant::now(), 0);
+    loop {
+        if used >= bytes || start.elapsed() >= time {
+            return true;
+        }
+        let Ok(chunk) = heard.try_recv() else { return false };
+        used += chunk.len();
+        let found = asks(tail, &chunk);
+        each(&chunk, found);
+    }
 }
 
 /// The pointer over the console's screen, from one frame to the next.
@@ -738,6 +842,62 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(whole(rows), whole(cols), kept, Dropped::default());
         parser.process(said.as_bytes());
         parser
+    }
+
+    fn fed(chunks: &[&[u8]]) -> Receiver<Vec<u8>> {
+        let (said, heard) = mpsc::channel();
+        for chunk in chunks {
+            said.send(chunk.to_vec()).unwrap();
+        }
+        heard
+    }
+
+    #[test]
+    fn a_cursor_question_split_across_two_chunks_is_answered_once() {
+        let heard = fed(&[b"abc\x1b[", b"6nxyz"]);
+        let (mut tail, mut cursor) = (Vec::new(), 0);
+        let more = drain(&heard, &mut tail, 1 << 20, Duration::from_secs(1), |_, asks| cursor += asks.cursor);
+        assert!(!more);
+        assert_eq!(cursor, 1);
+        let heard = fed(&[b"\x1b[6n", b"\x1b[6n\x1b[6"]);
+        let mut cursor = 0;
+        drain(&heard, &mut Vec::new(), 1 << 20, Duration::from_secs(1), |_, asks| cursor += asks.cursor);
+        assert_eq!(cursor, 2, "a question already answered is not found again in the tail");
+        let heard = fed(&[b"\x1b[", b"c"]);
+        let mut device = 0;
+        drain(&heard, &mut Vec::new(), 1 << 20, Duration::from_secs(1), |_, asks| device += usize::from(asks.device));
+        assert_eq!(device, 1);
+    }
+
+    #[test]
+    fn a_poll_stops_at_its_budget_and_leaves_the_rest_for_the_next() {
+        let chunks = vec![&[b'x'; 100][..]; 10];
+        let heard = fed(&chunks);
+        let mut got = 0;
+        let more = drain(&heard, &mut Vec::new(), 300, Duration::from_secs(1), |bytes, _| got += bytes.len());
+        assert!(more);
+        assert_eq!(got, 300);
+        let more = drain(&heard, &mut Vec::new(), 10_000, Duration::from_secs(1), |bytes, _| got += bytes.len());
+        assert!(!more);
+        assert_eq!(got, 1000);
+        let heard = fed(&chunks);
+        assert!(drain(&heard, &mut Vec::new(), 10_000, Duration::ZERO, |_, _| {}), "no time left leaves it all");
+    }
+
+    #[test]
+    fn a_full_channel_holds_the_reader_back_until_the_console_takes_what_it_has() {
+        let (said, heard) = mpsc::sync_channel(2);
+        let source = std::io::Cursor::new(vec![b'x'; 8192 * 10]);
+        let reader = std::thread::spawn(move || pump(source, said));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!reader.is_finished(), "the reader waits instead of reading it all");
+        assert_eq!(heard.try_iter().take(2).count(), 2);
+        let mut got = 2;
+        while let Ok(chunk) = heard.recv_timeout(Duration::from_secs(2)) {
+            got += usize::from(!chunk.is_empty());
+        }
+        assert_eq!(got, 10);
+        reader.join().unwrap();
     }
 
     fn lines(parser: &mut vt100::Parser<Dropped>) -> Lines<'_> {

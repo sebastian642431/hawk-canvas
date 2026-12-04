@@ -393,12 +393,20 @@ pub(crate) mod job {
             job
         }
 
-        pub fn tie(process: std::os::windows::io::RawHandle) -> Option<Job> {
-            let job = Job::new().filter(|job| unsafe { AssignProcessToJobObject(job.0, process) } != 0);
+        pub fn empty() -> Option<Job> {
+            let job = Job::new();
             if job.is_none() {
                 log::warn!("a console's shell is not tied to the app: what it starts may outlive it");
             }
             job
+        }
+
+        pub fn adopt(self, process: std::os::windows::io::RawHandle) -> Option<Job> {
+            let assigned = unsafe { AssignProcessToJobObject(self.0, process) } != 0;
+            if !assigned {
+                log::warn!("a console's shell is not tied to the app: what it starts may outlive it");
+            }
+            assigned.then_some(self)
         }
     }
 

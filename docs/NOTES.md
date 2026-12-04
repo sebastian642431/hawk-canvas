@@ -3925,3 +3925,19 @@ Configuration carries no comments either; what they said:
   files to the system clipboard to paste in Explorer, arrow keys moving the
   selection, and moving the open editor to the new path (it closes; the file
   keeps its card).
+
+## Terminal backpressure and input
+
+- Output from a shell travels over a bounded channel (64 chunks of 8 KB, 512 KB): when the console falls behind, the
+  reader thread blocks and the shell waits on the pty instead of the app growing without limit. `Terminal::poll`
+  handles at most 1 MB or 4 ms per call and asks for another frame (`wake_ui`) when anything may be left.
+- The cursor (`ESC [ 6 n`) and device (`ESC [ c`, `ESC [ 0 c`) questions are looked for in the last 3 bytes of the
+  previous chunk plus the new one, so a question cut between two reads is answered once.
+- Input (keys, answers, paste) goes to a writer thread per terminal over an unbounded channel; the UI never writes to
+  the pty. The thread ends when the terminal is dropped (the sender goes) or the pty refuses a write (the terminal is
+  then marked ended). It is not joined: a join could wait on a full pipe.
+- The job object (kill on close) is created before the shell is spawned and the shell is assigned to it right after
+  `spawn_command`, before the reader starts. A sub-millisecond window remains in which a child started by the shell
+  itself could escape, because portable-pty cannot spawn suspended.
+- QA: console/flood-stays-responsive.scn prints 200 MB; there is no frame-time step in the runner, so it proves the
+  end arrives and the marks show the app drawn meanwhile.
