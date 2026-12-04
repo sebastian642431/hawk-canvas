@@ -398,6 +398,88 @@ pub fn analyze(text: &str, line_starts: &[u32], lang: Lang, dialect: crate::symb
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Splice {
+    pub first: usize,
+    pub old_count: usize,
+    pub new_count: usize,
+    pub byte_delta: i64,
+}
+
+pub fn respliced(old: &Analysis, text: &str, line_starts: &[u32], lang: Lang, splice: &Splice) -> Analysis {
+    let n = line_starts.len();
+    let Splice { first, old_count, new_count, byte_delta } = *splice;
+    let delta = new_count as i64 - old_count as i64;
+    let old_end = (first + old_count) as u32;
+    let mut out = Analysis {
+        blocks: Vec::with_capacity(n.div_ceil(BLOCK_LINES)),
+        chunk_in_comment: Vec::with_capacity(n.div_ceil(CHUNK_LINES)),
+        painted: if delta == 0 { old.painted.clone() } else { None },
+        ..Default::default()
+    };
+    let c0 = (first / CHUNK_LINES).min(old.chunk_in_comment.len());
+    out.chunk_in_comment.extend_from_slice(&old.chunk_in_comment[..c0]);
+    out.blocks.extend_from_slice(&old.blocks[..(c0 * CHUNK_LINES / BLOCK_LINES).min(old.blocks.len())]);
+    let mut state = match old.chunk_in_comment.get(c0) {
+        Some(true) => State::BlockComment,
+        _ => State::Code,
+    };
+    let edited_end = (first + new_count).max(c0 * CHUNK_LINES + 1).div_ceil(CHUNK_LINES) * CHUNK_LINES;
+    let (mut toks, mut scratch) = (Vec::new(), Vec::new());
+    let mut block = (u16::MAX, 0u16, [0u32; 11]);
+    let mut i = c0 * CHUNK_LINES;
+    while i < n {
+        if i.is_multiple_of(CHUNK_LINES) {
+            let here = state == State::BlockComment;
+            let old_chunk = (i as i64 - delta) / CHUNK_LINES as i64;
+            let settled = delta == 0 && i >= edited_end && old.chunk_in_comment.get(old_chunk as usize) == Some(&here);
+            if settled || (delta != 0 && i >= edited_end) {
+                break;
+            }
+            out.chunk_in_comment.push(here);
+        }
+        let (s, e) = line_bounds(text, line_starts, i);
+        toks.clear();
+        tokenize_line(&text[s..e], s, lang, &mut state, &mut toks, &mut scratch);
+        for t in &toks {
+            block.0 = block.0.min(t.col);
+            block.1 = block.1.max(t.col.saturating_add(t.cols));
+            block.2[t.kind as usize] += t.cols as u32;
+        }
+        if i % BLOCK_LINES == BLOCK_LINES - 1 || i + 1 == n {
+            out.blocks.push(Block { lo: block.0, hi: block.1, kind: dominant_kind(&block.2) });
+            block = (u16::MAX, 0, [0; 11]);
+        }
+        i += 1;
+    }
+    let shifted = |line: usize, of: usize| ((line as i64 - delta).max(0) as usize).min(of.saturating_sub(1));
+    for c in out.chunk_in_comment.len()..n.div_ceil(CHUNK_LINES) {
+        let from = shifted(c * CHUNK_LINES, old.chunk_in_comment.len() * CHUNK_LINES) / CHUNK_LINES;
+        out.chunk_in_comment.push(old.chunk_in_comment.get(from).copied().unwrap_or(false));
+    }
+    for b in out.blocks.len()..n.div_ceil(BLOCK_LINES) {
+        let from = shifted(b * BLOCK_LINES, old.blocks.len() * BLOCK_LINES) / BLOCK_LINES;
+        out.blocks.push(old.blocks.get(from).copied().unwrap_or(Block { lo: u16::MAX, hi: 0, kind: TokenKind::Ident }));
+    }
+    let moved = |at: u32| if at >= old_end { (at as i64 + delta) as u32 } else { at.min((first + new_count) as u32) };
+    let edit_byte = line_starts.get(first).copied().unwrap_or(0) as i64;
+    let old_bytes_end = line_starts.get(first + new_count).map_or(text.len() as i64, |&s| s as i64) - byte_delta;
+    let moved_byte = |at: u32| match at as i64 {
+        at if at >= old_bytes_end => Some((at + byte_delta) as u32),
+        at if at < edit_byte => Some(at as u32),
+        _ => None,
+    };
+    out.symbols = old.symbols.clone();
+    for symbol in &mut out.symbols {
+        let line = moved(symbol.line).min(n.saturating_sub(1) as u32);
+        symbol.body_end = moved(symbol.body_end).max(line + 1);
+        (symbol.line, symbol.name_start) = (line, moved_byte(symbol.name_start).unwrap_or(u32::MAX));
+    }
+    out.impl_traits =
+        old.impl_traits.iter().filter_map(|&(symbol, start, len)| Some((symbol, moved_byte(start)?, len))).collect();
+    out
+}
+
 pub fn tokenize_range(text: &str, line_starts: &[u32], lang: Lang, lines: Range<usize>, in_comment: bool) -> Tokens {
     let mut out =
         Tokens { tokens: Vec::with_capacity(lines.len() * 6), line_start: Vec::with_capacity(lines.len() + 1) };

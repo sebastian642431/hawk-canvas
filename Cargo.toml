@@ -19,6 +19,7 @@ bytemuck = { version = "1", features = ["derive"] }
 ignore = "0.4"
 rayon = "1"
 regex = "1"
+rustc-hash = "2"
 rfd = "0.18"
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 pollster = "0.4"

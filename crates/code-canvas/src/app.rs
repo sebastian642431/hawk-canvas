@@ -28,6 +28,7 @@ mod tree_files;
 mod assistants;
 mod churn_watch;
 mod consoles;
+mod disk_looks;
 mod find_bar;
 mod folder_links;
 mod github_sync;
@@ -208,6 +209,7 @@ struct Drag {
 pub struct App {
     gfx: Option<Gfx>,
     grammars: crate::grammars::Grammars,
+    analyser: crate::analyser::Analyser,
     pages: Vec<Page>,
     active: usize,
     next_id: u32,
@@ -241,6 +243,7 @@ pub struct App {
     next_repaint: Option<Instant>,
     occluded: bool,
     frames_drawn: u32,
+    slowest_frame: f32,
     last_tick: Instant,
     progress_seen: u64,
     churn: crate::churn::Churn,
@@ -264,6 +267,7 @@ pub struct App {
     watcher: crate::watch::Watcher,
     auto_rescan: Option<Instant>,
     rescan_later: HashSet<u32>,
+    disk_looks: disk_looks::Worker,
     pending_job: Option<crate::tree_ops::Job>,
     pasting_cut: bool,
     tree_undo: Option<tree_files::Undoable>,
@@ -298,6 +302,7 @@ pub struct App {
     /// change once the card shows that side (or after a while, if it never does).
     change_when_diffed: Option<(u32, String, crate::page::DiffSide, Instant)>,
     text_checked: Instant,
+    offload: crate::offload::Offload,
     show_when_read: Option<Awaited>,
     back: Vec<Place>,
     forward: Vec<Place>,
@@ -411,6 +416,7 @@ impl App {
             next_repaint: None,
             occluded: false,
             frames_drawn: 0,
+            slowest_frame: 0.0,
             last_tick: Instant::now(),
             progress_seen: 0,
             churn: Default::default(),
@@ -424,6 +430,7 @@ impl App {
             ext,
             symbols_stale: None,
             grammars: Default::default(),
+            analyser: Default::default(),
             unsent_edit: HashMap::new(),
             typed: None,
             heads: HashMap::new(),
@@ -434,6 +441,7 @@ impl App {
             watcher: crate::watch::Watcher::new(),
             auto_rescan: None,
             rescan_later: HashSet::new(),
+            disk_looks: disk_looks::Worker::default(),
             pending_job: None,
             pasting_cut: false,
             tree_undo: None,
@@ -468,6 +476,7 @@ impl App {
             change_turn: None,
             change_when_diffed: None,
             text_checked: Instant::now(),
+            offload: Default::default(),
             show_when_read: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -708,25 +717,37 @@ impl App {
             }
             Err(why) if why.is_empty() => {}
             Err(why) => {
-                if !self.show_dropped(&already_there, "was already in") {
-                    self.ext.notice(ext::Level::Warn, "files", format!("\"{shown}\" was not copied: {why}."));
-                }
+                let otherwise = format!("\"{shown}\" was not copied: {why}.");
+                self.show_dropped(&already_there, "was already in", Some(otherwise));
             }
         }
         self.request_redraw();
     }
 
-    fn show_dropped(&mut self, target: &Path, arrival: &str) -> bool {
-        if !target.is_file() {
+    fn show_dropped(&mut self, target: &Path, arrival: &str, otherwise: Option<String>) {
+        let inside = self.locate_file(target).map(|(i, rel)| (self.pages[i].id, self.pages[i].root.clone(), rel));
+        self.offload.drops.check(target.to_path_buf(), arrival, inside, otherwise);
+    }
+
+    fn dropped_checked(&mut self) {
+        for dropped in self.offload.drops.take() {
+            if !self.dropped_shown(&dropped) {
+                if let Some(otherwise) = dropped.otherwise {
+                    self.ext.notice(ext::Level::Warn, "files", otherwise);
+                }
+            }
+        }
+    }
+
+    fn dropped_shown(&mut self, dropped: &crate::offload::Dropped) -> bool {
+        if !dropped.is_file {
             return false;
         }
-        let inside = self.locate_file(target);
-        if let Some((i, _)) = &inside {
-            self.pages[*i].refresh_git();
+        if let Some(page) = self.pages.iter_mut().find(|p| Some(p.id) == dropped.page) {
+            page.refresh_git();
         }
-        let unlisted =
-            inside.is_some_and(|(i, rel)| crate::git::not_ignored(&self.pages[i].root, vec![rel]).is_empty());
-        let opened = self.open_media(target);
+        let (target, arrival, unlisted) = (dropped.target.as_path(), dropped.arrival.as_str(), dropped.ignored);
+        let opened = self.play_media(target);
         if !unlisted && !opened {
             return false;
         }
@@ -756,7 +777,7 @@ impl App {
         for (target, result) in arrived {
             match result {
                 Ok(()) => {
-                    self.show_dropped(&target, "is now in");
+                    self.show_dropped(&target, "is now in", None);
                 }
                 Err(why) => {
                     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1092,7 +1113,7 @@ impl App {
 
     fn relayout(&mut self) {
         if let (Some(g), Some(page)) = (self.gfx.as_ref(), self.pages.get_mut(self.active)) {
-            page.relayout(&g.renderer, &g.device, &self.ui.filters);
+            page.refilter(&g.gpu(), &self.ui.filters);
         }
         self.request_redraw();
     }
@@ -1280,7 +1301,21 @@ impl App {
         }
     }
 
-    fn on_disk_changes(&mut self, mut batch: crate::watch::Batch) {
+    fn on_disk_changes(&mut self, batch: crate::watch::Batch) {
+        let looks = self.disk_looks_of(batch);
+        self.take_in_disk_looks(looks.into_iter().map(disk_looks::look).collect());
+    }
+
+    fn on_disk_changes_later(&mut self, batch: crate::watch::Batch) {
+        let looks = self.disk_looks_of(batch);
+        if looks.is_empty() {
+            self.request_redraw();
+        } else if let Some(looked) = self.disk_looks.ask(looks) {
+            self.take_in_disk_looks(looked);
+        }
+    }
+
+    fn disk_looks_of(&mut self, mut batch: crate::watch::Batch) -> Vec<disk_looks::Look> {
         log::debug!(
             "changed on disk: {} files {:?}, git of {} folders",
             batch.files.len(),
@@ -1307,22 +1342,22 @@ impl App {
             false
         });
         if batch.files.is_empty() && batch.git.is_empty() {
-            return;
+            return Vec::new();
         }
         for root in &batch.git {
             if let Some(page) = self.pages.iter_mut().find(|p| &p.root == root) {
                 page.refresh_git();
             }
         }
-        let mut known: Vec<Vec<String>> = vec![Vec::new(); self.pages.len()];
-        let mut other: Vec<Vec<String>> = vec![Vec::new(); self.pages.len()];
-        let mut seen: Option<(usize, String, u32)> = None;
+        let page_look =
+            |p: &Page| disk_looks::Look { page: p.id, root: p.root.clone(), only: p.only, items: Vec::new() };
+        let mut looks: Vec<disk_looks::Look> = self.pages.iter().map(page_look).collect();
         let now = Instant::now();
-        for path in &batch.files {
-            if self.is_unfollowed(path) {
+        for path in batch.files {
+            if self.is_unfollowed(&path) {
                 continue;
             }
-            let Some((i, rel)) = self.locate_file(path) else { continue };
+            let Some((i, rel)) = self.locate_file(&path) else { continue };
             self.churn.wrote(now, &self.pages[i].root, &rel);
             if skipped(&rel) {
                 continue;
@@ -1331,53 +1366,52 @@ impl App {
                 self.sharing.touched.push((self.pages[i].id, rel.clone()));
             }
             let on_canvas = self.pages[i].ready().is_some_and(|r| r.repo.file_index(&rel).is_some());
-            match (on_canvas, path.is_file()) {
-                (true, true) => {
-                    self.pictures.forget(path);
-                    known[i].push(rel)
+            let under = match on_canvas {
+                true => {
+                    self.pictures.forget(&path);
+                    Vec::new()
                 }
-                (true, false) => {
-                    let page = &self.pages[i];
-                    let unsaved = page.editors.get(&rel).is_some_and(|e| e.dirty);
-                    if unsaved && self.changed_under.insert((page.id, rel.clone())) {
-                        let text = format!(
-                            "{rel} was deleted by another program while it has changes not saved here. Saving will write it again."
-                        );
-                        self.ext.notice(ext::Level::Warn, "Files", text);
-                    }
-                    other[i].push(rel)
+                false => {
+                    let under =
+                        self.pages[i].ready().map(|r| r.repo.files_under(&rel).map(|f| f.rel_path.clone()).collect());
+                    under.unwrap_or_default()
                 }
-                (false, true) => other[i].push(rel),
-                (false, false) if !path.exists() => {
-                    let under = self.pages[i].ready().map(|r| r.repo.files_under(&rel).map(|f| f.rel_path.clone()));
-                    other[i].extend(under.into_iter().flatten());
-                }
-                (false, false) => {}
-            }
-        }
-        for i in 0..self.pages.len() {
-            if self.pages[i].only {
-                other[i].clear();
-            }
-            let root = self.pages[i].root.clone();
-            let fresh = if other[i].is_empty() {
-                Vec::new()
-            } else {
-                crate::git::not_ignored(&root, std::mem::take(&mut other[i]))
             };
-            if known[i].is_empty() && fresh.is_empty() {
+            looks[i].items.push(disk_looks::Item { path, rel, on_canvas, under });
+        }
+        looks.retain(|look| !look.items.is_empty());
+        looks
+    }
+
+    fn take_in_disk_looks(&mut self, looked: Vec<disk_looks::Looked>) {
+        let mut seen: Option<(usize, String, u32)> = None;
+        for looked in looked {
+            let Some(i) = self.pages.iter().position(|page| page.id == looked.page) else { continue };
+            for rel in &looked.deleted {
+                let page = &self.pages[i];
+                let unsaved = page.editors.get(rel).is_some_and(|e| e.dirty);
+                if unsaved && self.changed_under.insert((page.id, rel.clone())) {
+                    let text = format!(
+                        "{rel} was deleted by another program while it has changes not saved here. Saving will write it again."
+                    );
+                    self.ext.notice(ext::Level::Warn, "Files", text);
+                }
+            }
+            let disk_looks::Looked { root, mut known, fresh: made_or_gone, .. } = looked;
+            let fresh: Vec<String> = made_or_gone.iter().map(|(rel, _)| rel.clone()).collect();
+            if known.is_empty() && fresh.is_empty() {
                 continue;
             }
             // A file git ignores (a log a running server keeps writing) changes nothing git says, and
             // reading git again for each of its writes kept a dozen git processes running all the time.
             let page = &self.pages[i];
             let ignored = |rel: &String| page.git.as_ref().is_some_and(|git| git.ignores(rel));
-            if fresh.iter().chain(&known[i]).any(|rel| !ignored(rel)) {
+            if fresh.iter().chain(&known).any(|rel| !ignored(rel)) {
                 self.pages[i].refresh_git();
             }
-            let rescan = self.pages[i].ready().is_none() || fresh.len() + known[i].len() > ONE_BY_ONE;
-            for rel in fresh.iter().filter(|_| !rescan) {
-                let made = root.join(rel).is_file();
+            let rescan = self.pages[i].ready().is_none() || fresh.len() + known.len() > ONE_BY_ONE;
+            for (rel, made) in made_or_gone.iter().filter(|_| !rescan) {
+                let made = *made;
                 let page = &mut self.pages[i];
                 if !made && page.editors.get(rel).is_some_and(|e| !e.dirty) {
                     page.editors.remove(rel);
@@ -1398,14 +1432,14 @@ impl App {
                 }
             }
             if rescan {
-                let reveal = fresh.iter().find(|rel| root.join(rel).is_file()).cloned();
+                let reveal = made_or_gone.iter().find(|(_, made)| *made).map(|(rel, _)| rel.clone());
                 if self.rescan_quietly(i, reveal) {
                     continue;
                 }
                 self.rescan_later.insert(self.pages[i].id);
-                known[i].truncate(ONE_BY_ONE * 2);
+                known.truncate(ONE_BY_ONE * 2);
             }
-            for rel in std::mem::take(&mut known[i]) {
+            for rel in std::mem::take(&mut known) {
                 let page = &mut self.pages[i];
                 if page.editors.get(&rel).is_some_and(|e| e.dirty) {
                     let theirs = std::fs::read_to_string(root.join(&rel)).ok().map(|text| crate::share::body(&text));
@@ -2019,19 +2053,27 @@ impl App {
     fn after_edit(&mut self) {
         let Some(page) = self.pages.get_mut(self.active) else { return };
         let Some(rel) = page.editing.clone() else { return };
-        if let Some(g) = self.gfx.as_mut() {
-            g.renderer.text.drop_page(page.id);
-            page.show_edit(&rel, "typed", &g.gpu(), &self.ui.filters);
-        }
         let id = page.id;
-        if let Some(r) = page.ready_mut() {
-            if let Some(index) = r.repo.file_index(&rel) {
-                let serial = self.grammars.ask(id, index, &r.repo.files[index], true);
-                let painted = serial.and_then(|serial| self.grammars.wait(id, index, serial));
-                if let (Some(painted), Some(g)) = (painted, self.gfx.as_ref()) {
-                    r.paint(index, painted, &g.gpu());
+        let shown = match self.gfx.as_mut() {
+            Some(g) => {
+                let shown = page.show_typed(&rel, &g.gpu(), &self.ui.filters);
+                if let Some(shown) = &shown {
+                    match shown.chunks.clone().filter(|_| page.edited_wrap().is_none()) {
+                        Some(chunks) => g.renderer.text.drop_file_chunks(id, shown.index as u32, chunks),
+                        None => g.renderer.text.drop_file(id, shown.index as u32),
+                    }
                 }
+                shown
             }
+            None => None,
+        };
+        if let (Some(shown), Some(r)) = (shown, page.ready()) {
+            let file = &r.repo.files[shown.index];
+            match shown.same {
+                Some(same) => self.grammars.ask_after_edit(id, shown.index, file, same),
+                None => drop(self.grammars.ask(id, shown.index, file, true)),
+            }
+            self.analyser.ask(id, shown.index, file);
         }
         page.want_head(&rel);
         if crate::versions::is_manifest(rel.rsplit('/').next().unwrap_or(&rel)) {
@@ -2330,30 +2372,56 @@ impl App {
     }
 
     fn save_file(&mut self, index: usize, rel: &str, format: bool) -> bool {
-        let Some(page) = self.pages.get_mut(index) else { return false };
-        let path = page.root.join(rel);
-        let Some(editor) = page.editors.get_mut(rel).filter(|editor| editor.dirty) else { return false };
-        if let Err(e) = self.watcher.write(&path, editor.text()) {
+        let Some((path, text)) = self.to_write(index, rel) else { return false };
+        let written = crate::files::write_atomic(&path, text.as_bytes());
+        let saved = self.wrote(index, rel, &path, &text, written, format);
+        if let Some(page) = self.pages.get_mut(index).filter(|_| saved) {
+            page.refresh_git();
+        }
+        saved
+    }
+
+    fn to_write(&self, index: usize, rel: &str) -> Option<(PathBuf, String)> {
+        let page = self.pages.get(index)?;
+        let editor = page.editors.get(rel).filter(|editor| editor.dirty)?;
+        Some((page.root.join(rel), editor.text()))
+    }
+
+    fn wrote(
+        &mut self,
+        index: usize,
+        rel: &str,
+        path: &Path,
+        text: &str,
+        written: std::io::Result<()>,
+        format: bool,
+    ) -> bool {
+        if let Err(e) = written {
             log::error!("cannot save {}: {e}", path.display());
             self.ext.notice(ext::Level::Error, "Files", format!("{} could not be saved: {e}", path.display()));
             return false;
         }
-        editor.mark_saved();
-        self.unsent_edit.remove(&path);
+        self.watcher.wrote(path, text.as_bytes());
+        let Some(page) = self.pages.get_mut(index) else { return false };
+        if let Some(editor) = page.editors.get_mut(rel) {
+            editor.mark_saved();
+        }
+        self.unsent_edit.remove(path);
         self.changed_under.remove(&(page.id, rel.to_string()));
         self.merged_in.remove(&(page.id, rel.to_string()));
         log::info!("saved {}", path.display());
         if let (Some(folder), Some(session)) = (page.shared, self.sharing.session.as_mut()) {
             session.saved(folder, rel, format);
         }
-        self.ext.file_changed(&path);
+        self.ext.file_changed(path);
         if let Some(g) = self.gfx.as_mut() {
-            g.renderer.text.drop_page(page.id);
+            if let Some(file) = page.ready().and_then(|r| r.repo.file_index(rel)) {
+                g.renderer.text.drop_file(page.id, file as u32);
+            }
             page.reload_file(rel, "saved", &g.gpu(), &self.ui.filters);
         }
-        page.refresh_git();
         if format {
-            self.ext.format_on_save(&path);
+            self.ext.format_on_save(path);
         }
         true
     }
@@ -2371,8 +2439,8 @@ impl App {
     }
 
     fn save_some(&mut self, files: Vec<(usize, String)>, format: bool, quietly: bool) {
-        let mut saved = false;
         let mut held: Option<(usize, String)> = None;
+        let mut writes = Vec::new();
         for (index, rel) in files {
             let own = self.pages.get(index).filter(|page| page.shared.is_none()).map(|page| page.id);
             if own.is_some_and(|id| self.changed_under.contains(&(id, rel.clone()))) {
@@ -2381,8 +2449,23 @@ impl App {
                 }
                 continue;
             }
-            saved |= self.save_file(index, &rel, format);
+            if let Some((path, text)) = self.to_write(index, &rel) {
+                writes.push((index, rel, path, text));
+            }
         }
+        let written = write_all(&writes);
+        let mut saved_in: Vec<usize> = Vec::new();
+        for ((index, rel, path, text), written) in writes.iter().zip(written) {
+            if self.wrote(*index, rel, path, text, written, format) && !saved_in.contains(index) {
+                saved_in.push(*index);
+            }
+        }
+        for &index in &saved_in {
+            if let Some(page) = self.pages.get_mut(index) {
+                page.refresh_git();
+            }
+        }
+        let saved = !saved_in.is_empty();
         if let Some((index, rel)) = held {
             self.ask_overwrite(index, &rel);
         }
@@ -2449,7 +2532,9 @@ impl App {
                 page.editing = None;
             }
             if let Some(g) = self.gfx.as_mut() {
-                g.renderer.text.drop_page(page.id);
+                if let Some(file) = page.ready().and_then(|r| r.repo.file_index(rel)) {
+                    g.renderer.text.drop_file(page.id, file as u32);
+                }
                 page.reload_file(rel, "read again", &g.gpu(), &self.ui.filters);
             }
         }
@@ -2809,7 +2894,11 @@ impl App {
     }
 
     fn open_media(&mut self, path: &Path) -> bool {
-        let Some(kind) = crate::media::kind(path).filter(|_| path.is_file()) else { return false };
+        path.is_file() && self.play_media(path)
+    }
+
+    fn play_media(&mut self, path: &Path) -> bool {
+        let Some(kind) = crate::media::kind(path) else { return false };
         let played = canvas_core::scan::media_kind(&path.to_string_lossy()).is_some_and(|what| what != "picture");
         if played && self.playing.as_deref() != Some(path) {
             self.webviews.allow_file(path);
@@ -4609,7 +4698,15 @@ impl App {
         match step {
             Step::Wait(_) => {}
             Step::Fit => self.apply(Action::Fit),
-            Step::Frames => log::info!("frames: {} since the last frames step", std::mem::take(&mut self.frames_drawn)),
+            Step::Frames => {
+                let (frames, slowest) =
+                    (std::mem::take(&mut self.frames_drawn), std::mem::take(&mut self.slowest_frame));
+                static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let report = REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                log::info!(
+                    "frames: {frames} since the last frames step, the slowest {slowest:.1} ms (report {report})"
+                );
+            }
             Step::Locate => self.apply(Action::FrameSelection),
             Step::Goto(path) => self.apply(Action::FlyToPath(path)),
             Step::Search(text) => {
@@ -5458,6 +5555,7 @@ impl App {
         }
         self.console_cards();
         self.startup_asks();
+        self.take_edit_analysis();
         if let Some((_, at)) = self.zoom_rest.filter(|(since, _)| since.elapsed() > Duration::from_millis(180)) {
             self.zoom_rest = None;
             let vp = self.viewport();
@@ -5618,10 +5716,15 @@ impl App {
             self.pages.iter().filter(|p| !p.is_waiting()).map(|p| (p.root.clone(), !p.only)).collect();
         self.watcher.set_folders(&folders);
         if let Some(batch) = self.watcher.poll() {
-            self.on_disk_changes(batch);
+            self.on_disk_changes_later(batch);
             changed = true;
         }
-        busy |= self.watcher.busy();
+        let looked = self.disk_looks.answers();
+        if !looked.is_empty() {
+            self.take_in_disk_looks(looked);
+            changed = true;
+        }
+        busy |= self.watcher.busy() || self.disk_looks.busy();
         self.watch_churn();
         busy |= self.settle_switches();
         busy |= self.change_when_diffed.is_some();
@@ -5700,34 +5803,18 @@ impl App {
             self.find_refresh(false);
             changed = true;
         }
-        let budget = crate::page::text_budget();
-        if self.text_checked.elapsed() > Duration::from_secs(2) {
+        let trim = self.text_checked.elapsed() > Duration::from_secs(2);
+        if trim {
             self.text_checked = Instant::now();
-            if canvas_core::scan::loaded_text_bytes() > budget {
-                let share = budget / self.pages.len().max(1);
-                let freed: usize =
-                    self.pages.iter_mut().filter_map(Page::ready_mut).map(|r| r.repo.trim_text(share)).sum();
-                log::debug!("text over its budget: {} MB let go", freed >> 20);
-            }
         }
         let idle = self.drag.is_none() && self.last_input.elapsed() > Duration::from_millis(400);
-        let share = (budget / self.pages.len().max(1)) as u64;
-        for page in self.pages.iter_mut().filter(|page| idle && page.target.is_none()) {
-            let (at, batch) = (page.warm_at, page.warm_batch);
-            let Some(r) = page.ready().filter(|r| at < r.repo.files.len() && r.repo.text_bytes / 3 * 4 < share) else {
-                continue;
-            };
-            let started = Instant::now();
-            page.warm_at = r.repo.warm(at, batch);
-            let took = started.elapsed();
-            page.warm_batch = match took.as_millis() {
-                0..=5 => (batch * 2).min(8192),
-                14.. => (batch / 2).max(64),
-                _ => batch,
-            };
-            busy = true;
-            break;
+        let step = self.offload.text.step(&mut self.pages, crate::page::text_budget(), trim, idle);
+        changed |= step.redraw;
+        busy |= step.busy;
+        if step.more {
+            crate::ext::wake_ui();
         }
+        self.dropped_checked();
         busy |= self.follow_now();
         if changed {
             self.request_redraw();
@@ -5951,6 +6038,24 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn take_edit_analysis(&mut self) {
+        if self.grammars.fresh() {
+            self.request_redraw();
+        }
+        for done in self.analyser.take() {
+            let Some(page) = self.pages.iter_mut().find(|page| page.id == done.page) else { continue };
+            let PageState::Ready(r) = &mut page.state else { continue };
+            let Some(g) = self.gfx.as_mut() else { continue };
+            let Some(chunks) = r.repo.take_analysis(done.file, done.analysed) else { continue };
+            r.tokens.forget_chunks(done.file, &chunks);
+            g.renderer.text.drop_chunks(done.page, done.file as u32, &chunks);
+            let gpu = g.gpu();
+            r.gpu.blocks_changed(gpu.device, gpu.queue, &r.repo, &r.layout, done.file);
+            self.symbols_stale.get_or_insert_with(Instant::now);
+            self.request_redraw();
         }
     }
 
@@ -6522,6 +6627,7 @@ impl App {
 
         let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.frame_ms = self.frame_ms * 0.8 + (build_ms + render_ms) * 0.2;
+        self.slowest_frame = self.slowest_frame.max(build_ms + render_ms);
         g.window.pre_present_notify();
         let t_present = Instant::now();
         g.queue.present(frame);
@@ -6553,6 +6659,10 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: winit::event::StartCause) {
+        self.offload.stall.begin();
+    }
+
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {}
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -6986,7 +7096,26 @@ impl ApplicationHandler for App {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
+        self.offload.stall.end();
     }
+}
+
+fn write_all(writes: &[(usize, String, PathBuf, String)]) -> Vec<std::io::Result<()>> {
+    let write = |part: &[(usize, String, PathBuf, String)]| -> Vec<std::io::Result<()>> {
+        part.iter().map(|(.., path, text)| crate::files::write_atomic(path, text.as_bytes())).collect()
+    };
+    if writes.len() < 2 {
+        return write(writes);
+    }
+    let per = writes.len().div_ceil(8);
+    std::thread::scope(|scope| {
+        let running: Vec<_> = writes.chunks(per).map(|part| (part.len(), scope.spawn(move || write(part)))).collect();
+        let joined = running.into_iter().map(|(n, running)| {
+            let stopped = || (0..n).map(|_| Err(std::io::Error::other("the write stopped"))).collect();
+            running.join().unwrap_or_else(|_| stopped())
+        });
+        joined.flatten().collect()
+    })
 }
 
 fn own_build() -> Option<(PathBuf, Option<std::time::SystemTime>, u64)> {

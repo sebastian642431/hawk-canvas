@@ -688,6 +688,91 @@ fn real_key(path: &Path) -> Option<String> {
     Some(path_key(&canvas_core::scan::clean_path(real).to_string_lossy()))
 }
 
+fn workspace_path(path: &Path, folders: &[PathBuf], forbidden: &[PathBuf]) -> Result<(), &'static str> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err("it is not a full path");
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("it goes up with ..");
+    }
+    if path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git")) {
+        return Err("it is inside .git");
+    }
+    let mut near = path;
+    while std::fs::symlink_metadata(near).is_err() {
+        near = near.parent().ok_or("it cannot be found")?;
+    }
+    let real = real_key(near).ok_or("it cannot be found")?;
+    let inside = |root: &PathBuf| {
+        real_key(root).is_some_and(|root| {
+            let root = root.trim_end_matches('/');
+            real.len() > root.len() && real.starts_with(root) && real[root.len()..].starts_with('/')
+        })
+    };
+    if !folders.iter().any(inside) {
+        return Err("it is outside the open folders");
+    }
+    if forbidden.iter().any(inside) {
+        return Err("it is in the app's own folders");
+    }
+    Ok(())
+}
+
+fn file_operation(op: &Value, folders: &[PathBuf], forbidden: &[PathBuf]) -> Result<(), String> {
+    let get = |key: &str| op.get(key).and_then(Value::as_str).map(PathBuf::from);
+    let flag = |key: &str| op.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let kind = op.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let allowed = |p: &Path| workspace_path(p, folders, forbidden).map_err(|why| format!("{}: {why}", p.display()));
+    match kind {
+        "create" => {
+            let path = get("path").ok_or("no path")?;
+            allowed(&path)?;
+            if path.exists() && !flag("overwrite") {
+                return if flag("ignoreIfExists") { Ok(()) } else { Err(format!("{} exists", path.display())) };
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, b"").map_err(|e| e.to_string())
+        }
+        "delete" => {
+            let path = get("path").ok_or("no path")?;
+            allowed(&path)?;
+            if !path.exists() {
+                return if flag("ignoreIfNotExists") {
+                    Ok(())
+                } else {
+                    Err(format!("{} is not there", path.display()))
+                };
+            }
+            if path.is_dir() {
+                if flag("recursive") {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_dir(&path)
+                }
+            } else {
+                std::fs::remove_file(&path)
+            }
+            .map_err(|e| e.to_string())
+        }
+        "rename" => {
+            let (from, to) = (get("from").ok_or("no source")?, get("to").ok_or("no target")?);
+            allowed(&from)?;
+            allowed(&to)?;
+            if to.exists() && !flag("overwrite") {
+                return if flag("ignoreIfExists") { Ok(()) } else { Err(format!("{} exists", to.display())) };
+            }
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&from, &to).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unknown file operation {other}")),
+    }
+}
+
 pub fn writable(path: &Path, open: &[PathBuf], folders: &[PathBuf], forbidden: &[PathBuf]) -> Result<(), &'static str> {
     use std::path::Component;
     if !path.is_absolute() {
@@ -763,6 +848,8 @@ pub struct Extensions {
     focused: Option<PathBuf>,
     pending: HashMap<u64, Pending>,
     revisions: HashMap<PathBuf, u64>,
+    synced: HashMap<PathBuf, String>,
+    unsent: HashMap<PathBuf, String>,
     next_request: u64,
     jobs_tx: Sender<Job>,
     jobs_rx: Receiver<Job>,
@@ -1101,6 +1188,36 @@ fn manifest_grammars(v: &Value, dir: &Path) -> Vec<GrammarDecl> {
         .collect()
 }
 
+const MAX_BACKLOG: usize = 1000;
+
+#[derive(Debug, PartialEq)]
+struct TextChange {
+    start: usize,
+    end: usize,
+    text: String,
+    old_length: usize,
+}
+
+fn text_change(old: &str, new: &str) -> Option<TextChange> {
+    if old == new {
+        return None;
+    }
+    let head = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).count();
+    let head_bytes: usize = old.chars().take(head).map(char::len_utf8).sum();
+    let (o, n) = (&old[head_bytes..], &new[head_bytes..]);
+    let tail = o.chars().rev().zip(n.chars().rev()).take_while(|(a, b)| a == b).count();
+    let tail_bytes: usize = o.chars().rev().take(tail).map(char::len_utf8).sum();
+    let (cut_old, cut_new) = (&o[..o.len() - tail_bytes], &n[..n.len() - tail_bytes]);
+    let start = old[..head_bytes].encode_utf16().count();
+    let end = start + cut_old.encode_utf16().count();
+    let old_length = start + o.encode_utf16().count();
+    let changed = (end - start).max(cut_new.encode_utf16().count());
+    if changed * 2 > new.encode_utf16().count() {
+        return None;
+    }
+    Some(TextChange { start, end, text: cut_new.to_string(), old_length })
+}
+
 impl Extensions {
     pub fn new(data_dir: PathBuf, waker: Waker) -> Self {
         let dir = data_dir.join("extensions");
@@ -1155,6 +1272,8 @@ impl Extensions {
             focused: None,
             pending: HashMap::new(),
             revisions: HashMap::new(),
+            synced: HashMap::new(),
+            unsent: HashMap::new(),
             next_request: 1,
             jobs_tx,
             jobs_rx,
@@ -1483,6 +1602,8 @@ impl Extensions {
             host.stop();
         }
         self.host_running = false;
+        self.synced.clear();
+        self.unsent.clear();
         self.pending.clear();
         self.status_items.clear();
         self.dropped_webviews.extend(self.webviews.drain(..).filter_map(|w| w.handle));
@@ -1540,6 +1661,13 @@ impl Extensions {
     }
 
     fn send(&mut self, message: Value) {
+        if !self.unsent.is_empty() {
+            self.flush_edits();
+        }
+        self.send_now(message);
+    }
+
+    fn send_now(&mut self, message: Value) {
         if let Some(host) = self.host.as_mut() {
             host.send(&message);
         }
@@ -1586,6 +1714,8 @@ impl Extensions {
             let old = self.open.remove(0);
             self.decorations.remove(&path_key(&old.to_string_lossy()));
             self.forget_lenses(&old);
+            self.unsent.remove(&old);
+            self.synced.remove(&old);
             self.send(json!({ "type": "close", "path": old }));
         }
         if let Some(f) = focus {
@@ -1601,8 +1731,37 @@ impl Extensions {
             self.open.push(path.to_path_buf());
         }
         self.bump_revision(path);
-        self.send(json!({ "type": "edit", "path": path, "text": text }));
+        self.unsent.insert(path.to_path_buf(), text.to_string());
         self.lenses_edited(path);
+    }
+
+    pub fn flush_edits(&mut self) {
+        if self.unsent.is_empty() {
+            return;
+        }
+        let Some(host) = self.host.as_ref() else {
+            self.unsent.clear();
+            return;
+        };
+        if host.backlog() > MAX_BACKLOG {
+            for path in self.unsent.keys() {
+                self.synced.remove(path);
+            }
+            return;
+        }
+        for (path, text) in std::mem::take(&mut self.unsent) {
+            let message = match self.synced.get(&path).and_then(|old| text_change(old, &text)) {
+                Some(change) => json!({
+                    "type": "edit",
+                    "path": &path,
+                    "length": change.old_length,
+                    "changes": [{ "start": change.start, "end": change.end, "text": change.text }],
+                }),
+                None => json!({ "type": "edit", "path": &path, "text": &text }),
+            };
+            self.synced.insert(path, text);
+            self.send_now(message);
+        }
     }
 
     fn bump_revision(&mut self, path: &Path) {
@@ -1614,6 +1773,8 @@ impl Extensions {
     }
 
     pub fn file_changed(&mut self, path: &Path) {
+        self.unsent.remove(path);
+        self.synced.remove(path);
         self.send(json!({ "type": "changed", "path": path }));
         self.lenses_stale(path);
     }
@@ -1861,6 +2022,7 @@ impl Extensions {
     }
 
     pub fn poll(&mut self) -> (Vec<Event>, bool) {
+        self.flush_edits();
         let mut events: Vec<Event> = self.dropped_webviews.drain(..).map(Event::WebviewClosed).collect();
         let mut changed = !events.is_empty() | self.gallery.poll();
 
@@ -1943,6 +2105,9 @@ impl Extensions {
         }
         match s("type").as_str() {
             "ready" => self.log_line("[host] ready"),
+            "resync" => {
+                self.synced.remove(&PathBuf::from(s("path")));
+            }
             "extension" => {
                 let (id, status) = (s("id"), s("status"));
                 if let Some(e) = self.installed.iter_mut().find(|e| e.id == id) {
@@ -2129,6 +2294,21 @@ impl Extensions {
                     self.status_items.push((id, text));
                 }
             }
+            "fileOps" => {
+                let id = m.get("id").cloned().unwrap_or(Value::Null);
+                let by = self.display_name(&s("extension"));
+                let ops = m.get("ops").and_then(Value::as_array).cloned().unwrap_or_default();
+                let result = if !self.trusted {
+                    Err("the folder is not trusted".to_string())
+                } else {
+                    ops.iter().try_for_each(|op| file_operation(op, &self.folders, &self.own_dirs))
+                };
+                if let Err(why) = &result {
+                    log::warn!("refused file operations of {by}: {why}");
+                    self.notice(Level::Warn, &by, format!("was not let change files: {}", clip(why, MAX_TEXT)));
+                }
+                self.send_now(json!({ "type": "fileOpsReply", "id": id, "ok": result.is_ok() }));
+            }
             "write" => {
                 let (path, text) = (PathBuf::from(s("path")), s("text"));
                 let by = self.display_name(&s("extension"));
@@ -2304,17 +2484,6 @@ impl Extensions {
             .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
     }
 
-    pub fn decorations_under<'a>(&'a self, root: &Path) -> impl Iterator<Item = (&'a str, &'a FileDecorations)> + 'a {
-        let prefix = folder_prefix(root);
-        let len = prefix.len();
-        let under = move |key: &String, path: &String| key.starts_with(&prefix) && path.len() == key.len();
-        self.decorations
-            .iter()
-            .chain(self.own_decorations.iter())
-            .filter(move |(key, d)| under(key, &d.path))
-            .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
-    }
-
     pub fn set_own_decorations(&mut self, path: &str, key: &str, items: Vec<Decoration>) {
         let path = path.replace('\\', "/");
         let at = path_key(&path);
@@ -2394,6 +2563,48 @@ fn remove_dir_retrying(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply(old: &str, c: &TextChange) -> String {
+        let units: Vec<u16> = old.encode_utf16().collect();
+        let mut out = String::from_utf16_lossy(&units[..c.start]);
+        out.push_str(&c.text);
+        out.push_str(&String::from_utf16_lossy(&units[c.end..]));
+        out
+    }
+
+    #[test]
+    fn small_edit_in_a_big_text_is_a_range() {
+        let old = "line one\r\nline two\r\nline three\r\nline four\r\n".repeat(20);
+        let new = old.replacen("two", "2", 1);
+        let c = text_change(&old, &new).expect("range");
+        assert_eq!((c.start, c.end, c.text.as_str()), (15, 18, "2"));
+        assert_eq!(c.old_length, old.encode_utf16().count());
+        assert_eq!(apply(&old, &c), new);
+    }
+
+    #[test]
+    fn offsets_count_utf16_units_with_emoji() {
+        let old = format!("{}a😀b{}", "x".repeat(200), "y".repeat(200));
+        let new = old.replacen('😀', "😃", 1);
+        let c = text_change(&old, &new).expect("range");
+        assert_eq!(c.start, 201);
+        assert_eq!(c.end, 203);
+        assert_eq!(apply(&old, &c), new);
+    }
+
+    #[test]
+    fn insertion_at_the_end_and_crlf() {
+        let old = "a\r\n".repeat(100);
+        let new = format!("{old}b\r\n");
+        let c = text_change(&old, &new).expect("range");
+        assert_eq!(apply(&old, &c), new);
+        assert_eq!(text_change(&old, &old), None);
+    }
+
+    #[test]
+    fn big_rewrites_are_sent_whole() {
+        assert_eq!(text_change(&"a".repeat(100), &"b".repeat(100)), None);
+    }
 
     #[test]
     fn diagnostics_are_found_by_folder() {
@@ -2772,10 +2983,9 @@ mod tests {
             &json!({ "type": "decorations", "path": "C:\\Work\\App\\a.ts", "key": "k1", "items": [item] }),
             &mut events,
         );
-        let root = if cfg!(windows) { "c:\\work\\app" } else { "C:/Work/App" };
-        let found: Vec<_> = ext.decorations_under(Path::new(root)).collect();
-        assert_eq!(found[0].0, "a.ts");
-        assert_eq!(found[0].1.by_type["k1"][0].text, "boom");
+        let root = if cfg!(windows) { r"c:\work\app\a.ts" } else { "C:/Work/App/a.ts" };
+        let found: Vec<_> = ext.decorations_for(Path::new(root)).collect();
+        assert_eq!(found[0].by_type["k1"][0].text, "boom");
         ext.on_message(
             &json!({ "type": "decorations", "path": "C:\\Work\\App\\a.ts", "key": "k1", "items": [] }),
             &mut events,

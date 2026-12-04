@@ -100,12 +100,16 @@ impl Watcher {
 
     pub fn write(&mut self, path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
         crate::files::write_atomic(path, contents.as_ref())?;
-        let left = stamp_of(contents.as_ref());
+        self.wrote(path, contents.as_ref());
+        Ok(())
+    }
+
+    pub fn wrote(&mut self, path: &Path, contents: &[u8]) {
+        let left = stamp_of(contents);
         let resolved = std::fs::canonicalize(path).ok().filter(|r| r != path);
         for key in std::iter::once(path.to_path_buf()).chain(resolved) {
             self.own.insert(key, Own { at: Instant::now(), left });
         }
-        Ok(())
     }
 
     pub fn busy(&self) -> bool {

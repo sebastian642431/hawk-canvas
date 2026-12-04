@@ -4,6 +4,7 @@
 
 mod account;
 mod agents;
+mod analyser;
 mod app;
 mod bench;
 mod branch_switch;
@@ -31,6 +32,7 @@ mod keys;
 mod markdown;
 mod media;
 mod models;
+mod offload;
 mod overlay;
 mod page;
 mod paths;

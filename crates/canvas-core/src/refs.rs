@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 
 use crate::scan::{Repo, SourceFile};
 use crate::symbols::{symbol_at_line, Symbol, SymbolKind};
@@ -95,6 +96,46 @@ pub const MAX_PER_KIND: usize = 1500;
 
 const COMPACT_AT: usize = 1 << 14;
 
+const SEARCH_CHUNK: usize = 1024;
+
+struct Sought {
+    target: SymRef,
+    def: Site,
+    name: String,
+    container: Option<String>,
+    callable: bool,
+    many_defs: bool,
+}
+
+#[derive(Default)]
+struct Kept {
+    per_kind: [usize; 5],
+    over: [bool; 5],
+}
+
+impl Kept {
+    fn add(&mut self, rel: &mut Relations, r: Relation) {
+        let k = r.kind.index();
+        if self.per_kind[k] >= MAX_PER_KIND {
+            rel.truncated = true;
+            self.over[k] = true;
+            return;
+        }
+        self.per_kind[k] += 1;
+        rel.items.push(r);
+    }
+
+    fn full(&self) -> bool {
+        self.over[RelKind::Reference.index()] && self.over[RelKind::IncomingCall.index()]
+    }
+}
+
+fn name_starts(symbols: &[Symbol]) -> Vec<u32> {
+    let mut starts: Vec<u32> = symbols.iter().map(|s| s.name_start).collect();
+    starts.sort_unstable();
+    starts
+}
+
 type Key = (u64, u32, u32);
 
 fn key(hash: u64, at: SymRef) -> Key {
@@ -108,6 +149,23 @@ struct Named {
     clashing: HashMap<Box<str>, Vec<SymRef>>,
     added: Vec<(u64, SymRef)>,
     gone: Vec<u32>,
+}
+
+fn merged<T: Copy, K: Ord>(a: Vec<T>, b: Vec<T>, by: impl Fn(&T) -> K) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if by(&b[j]) < by(&a[i]) {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
 }
 
 fn name_hash(name: &str) -> u64 {
@@ -176,8 +234,12 @@ impl Named {
         Cow::Owned(out)
     }
 
-    fn clashes(&self, hash: u64) -> bool {
-        !self.clashing.is_empty() && self.clashing.keys().any(|name| name_hash(name) == hash)
+    fn clash_free(&self, entries: &[Entry]) -> bool {
+        if self.clashing.is_empty() {
+            return true;
+        }
+        let clashing: FxHashSet<u64> = self.clashing.keys().map(|name| name_hash(name)).collect();
+        entries.iter().all(|e| !clashing.contains(&e.0))
     }
 
     fn named_here(&self, hash: u64, mut same: impl FnMut(SymRef) -> bool) -> bool {
@@ -187,15 +249,7 @@ impl Named {
         self.added[self.added_run(hash)].first().is_none_or(|e| same(e.1))
     }
 
-    fn take(&mut self, hash: u64, at: SymRef) -> bool {
-        if self.clashes(hash) {
-            return false;
-        }
-        let wanted = key(hash, at);
-        if let Ok(i) = self.added.binary_search_by_key(&wanted, |e| key(e.0, e.1)) {
-            self.added.remove(i);
-            return true;
-        }
+    fn place(&self, wanted: Key) -> Option<usize> {
         let (mut lo, mut hi) = (0, self.hashes.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -205,30 +259,69 @@ impl Named {
                 hi = mid;
             }
         }
-        if lo == self.hashes.len() || key(self.hashes[lo], self.refs[lo]) != wanted {
-            return false;
-        }
-        match self.gone.binary_search(&(lo as u32)) {
-            Ok(_) => false,
-            Err(i) => {
-                self.gone.insert(i, lo as u32);
-                true
-            }
-        }
+        (lo < self.hashes.len() && key(self.hashes[lo], self.refs[lo]) == wanted).then_some(lo)
     }
 
-    fn put(&mut self, hash: u64, at: SymRef, same: impl FnMut(SymRef) -> bool) -> bool {
-        if self.clashes(hash) || !self.named_here(hash, same) {
+    fn take_all(&mut self, entries: &[Entry]) -> bool {
+        if !self.clash_free(entries) {
             return false;
         }
-        let wanted = key(hash, at);
-        match self.added.binary_search_by_key(&wanted, |e| key(e.0, e.1)) {
-            Ok(_) => false,
-            Err(i) => {
-                self.added.insert(i, (hash, at));
-                true
+        let mut wanted: Vec<Key> = entries.iter().map(|e| key(e.0, e.1)).collect();
+        wanted.sort_unstable();
+        if wanted.windows(2).any(|w| w[0] == w[1]) {
+            return false;
+        }
+        let (mut from_added, mut gone_now) = (Vec::new(), Vec::new());
+        for &k in &wanted {
+            if self.added.binary_search_by_key(&k, |e| key(e.0, e.1)).is_ok() {
+                from_added.push(k);
+                continue;
+            }
+            match self.place(k) {
+                Some(at) if !self.is_gone(at) => gone_now.push(at as u32),
+                _ => return false,
             }
         }
+        let mut next = 0;
+        self.added.retain(|e| {
+            let hit = next < from_added.len() && key(e.0, e.1) == from_added[next];
+            next += hit as usize;
+            !hit
+        });
+        if !gone_now.is_empty() {
+            let old = std::mem::take(&mut self.gone);
+            self.gone = merged(old, gone_now, |at| *at);
+        }
+        true
+    }
+
+    fn put_all(&mut self, entries: &[Entry], mut same: impl FnMut(SymRef, &str) -> bool) -> bool {
+        if !self.clash_free(entries) {
+            return false;
+        }
+        let mut fresh: Vec<(u64, SymRef)> = Vec::with_capacity(entries.len());
+        let mut sorted: Vec<&Entry> = entries.iter().collect();
+        sorted.sort_unstable_by_key(|e| key(e.0, e.1));
+        let mut first = 0;
+        while first < sorted.len() {
+            let (hash, _, name) = *sorted[first];
+            let run = sorted[first..].iter().take_while(|e| e.0 == hash).count();
+            let group = &sorted[first..first + run];
+            if group.iter().any(|e| e.2 != name) || group.windows(2).any(|w| w[0].1 == w[1].1) {
+                return false;
+            }
+            if !self.named_here(hash, |other| same(other, name)) {
+                return false;
+            }
+            fresh.extend(group.iter().map(|e| (e.0, e.1)));
+            first += run;
+        }
+        if fresh.iter().any(|e| self.added.binary_search_by_key(&key(e.0, e.1), |a| key(a.0, a.1)).is_ok()) {
+            return false;
+        }
+        let old = std::mem::take(&mut self.added);
+        self.added = merged(old, fresh, |e| key(e.0, e.1));
+        true
     }
 
     fn untidy(&self) -> usize {
@@ -332,19 +425,13 @@ impl SymbolIndex {
                 continue;
             }
             let named = if implementations { &mut self.impls } else { &mut self.by_name };
-            for &(hash, at, _) in &before {
-                if !named.take(hash, at) {
-                    return false;
-                }
-            }
-            for &(hash, at, name) in &after {
-                let same = |other: SymRef| match other.file == file {
-                    true => after.iter().any(|e| e.1 == other && e.2 == name),
-                    false => carries(files, other, name, implementations),
-                };
-                if !named.put(hash, at, same) {
-                    return false;
-                }
+            let made: FxHashSet<(SymRef, &str)> = after.iter().map(|e| (e.1, e.2)).collect();
+            let same = |other: SymRef, name: &str| match other.file == file {
+                true => made.contains(&(other, name)),
+                false => carries(files, other, name, implementations),
+            };
+            if !named.take_all(&before) || !named.put_all(&after, same) {
+                return false;
             }
             if named.untidy() > COMPACT_AT {
                 named.compact();
@@ -374,11 +461,10 @@ impl SymbolIndex {
     pub fn remove_file(&mut self, files: &[SourceFile], file: u32, old: &SourceFile) {
         for implementations in [false, true] {
             let named = if implementations { &mut self.impls } else { &mut self.by_name };
-            for (hash, at, _) in own_names(file, old, implementations) {
-                if !named.take(hash, at) {
-                    *self = SymbolIndex::build(files);
-                    return;
-                }
+            let gone: Vec<Entry> = own_names(file, old, implementations).collect();
+            if !named.take_all(&gone) {
+                *self = SymbolIndex::build(files);
+                return;
             }
         }
         self.by_name.shift_files(file + 1, false);
@@ -672,90 +758,95 @@ impl Repo {
         (sep == "::" || word.chars().next().is_some_and(char::is_uppercase)).then_some(word)
     }
 
-    pub fn relations(&self, target: SymRef, clicked: Option<Site>) -> Relations {
-        let started = Instant::now();
-        let def = self.sym_site(target);
+    fn sought(&self, target: SymRef) -> Sought {
         let name = self.sym_name(target).to_string();
-        let container = self.sym_container(target).map(str::to_string);
-        let tsym = *self.sym(target);
-        let mut items = vec![Relation {
+        Sought {
+            target,
+            def: self.sym_site(target),
+            many_defs: self.symbols.defs(&name).len() > 1,
+            name,
+            container: self.sym_container(target).map(str::to_string),
+            callable: self.sym(target).kind.is_callable(),
+        }
+    }
+
+    fn definition(&self, s: &Sought, clicked: Option<Site>) -> Relations {
+        let def = Relation {
             kind: RelKind::Definition,
-            from: clicked.filter(|c| *c != def).unwrap_or(def),
-            to: def,
+            from: clicked.filter(|c| *c != s.def).unwrap_or(s.def),
+            to: s.def,
             other: None,
-        }];
+        };
+        Relations { target: s.target, items: vec![def], truncated: false, search_ms: 0.0, exact: [false; 5] }
+    }
 
-        let many_defs = self.symbols.defs(&name).len() > 1;
-        let found: Vec<Vec<Relation>> = self
-            .files
-            .par_iter()
-            .enumerate()
-            .filter_map(|(fi, f)| {
-                if !f.may_contain(&name) || f.text().len() < name.len() || !f.text().contains(name.as_str()) {
-                    return None;
+    fn uses_in_file(&self, fi: u32, s: &Sought) -> Vec<Relation> {
+        let f = &self.files[fi as usize];
+        let name = s.name.as_str();
+        if !f.may_contain(name) || f.text().len() < name.len() || !f.text().contains(name) {
+            return Vec::new();
+        }
+        let bytes = f.text().as_bytes();
+        let mut chunks: HashMap<usize, Tokens> = HashMap::new();
+        let mut default_binding: Option<Option<SymRef>> = None;
+        let mut named: Option<Vec<u32>> = None;
+        let mut per_kind = [0usize; 2];
+        let mut out = Vec::new();
+        for (off, _) in f.text().match_indices(name) {
+            let end = off + name.len();
+            if (off > 0 && ident_byte(bytes[off - 1])) || (end < bytes.len() && ident_byte(bytes[end])) {
+                continue;
+            }
+            let line = f.line_starts().partition_point(|&s| s as usize <= off) - 1;
+            let chunk = line / CHUNK_LINES;
+            let tokens = chunks.entry(chunk).or_insert_with(|| f.tokenize_chunk(chunk));
+            let toks = tokens.line(line - chunk * CHUNK_LINES);
+            let Some(k) = toks.iter().position(|t| t.start as usize == off) else { continue };
+            let t = toks[k];
+            if !usable(&t) {
+                continue;
+            }
+            if named.get_or_insert_with(|| name_starts(&f.analysis.symbols)).binary_search(&(off as u32)).is_ok() {
+                continue;
+            }
+            if s.many_defs {
+                let q = self.qualifier(f, fi, line as u32, toks, k);
+                let bound = match q {
+                    Some(q) if self.symbols.defs(name).iter().any(|&c| self.sym_container(c) == Some(q)) => {
+                        (s.container.as_deref() == Some(q)).then_some(s.target)
+                    }
+                    _ => *default_binding.get_or_insert_with(|| self.resolve(name, fi, None, s.callable)),
+                };
+                if bound != Some(s.target) {
+                    continue;
                 }
-                let fi = fi as u32;
-                let bytes = f.text().as_bytes();
-                let mut chunks: HashMap<usize, Tokens> = HashMap::new();
-                let mut default_binding: Option<Option<SymRef>> = None;
-                let mut out = Vec::new();
-                for (off, _) in f.text().match_indices(name.as_str()) {
-                    let end = off + name.len();
-                    if (off > 0 && ident_byte(bytes[off - 1])) || (end < bytes.len() && ident_byte(bytes[end])) {
-                        continue;
-                    }
-                    let line = f.line_starts().partition_point(|&s| s as usize <= off) - 1;
-                    let chunk = line / CHUNK_LINES;
-                    let tokens = chunks.entry(chunk).or_insert_with(|| f.tokenize_chunk(chunk));
-                    let toks = tokens.line(line - chunk * CHUNK_LINES);
-                    let Some(k) = toks.iter().position(|t| t.start as usize == off) else { continue };
-                    let t = toks[k];
-                    if !usable(&t) {
-                        continue;
-                    }
-                    if f.analysis.symbols.iter().any(|s| s.name_start as usize == off) {
-                        continue;
-                    }
-                    if many_defs {
-                        let q = self.qualifier(f, fi, line as u32, toks, k);
-                        let bound = match q {
-                            Some(q) if self.symbols.defs(&name).iter().any(|&c| self.sym_container(c) == Some(q)) => {
-                                (container.as_deref() == Some(q)).then_some(target)
-                            }
-                            _ => *default_binding
-                                .get_or_insert_with(|| self.resolve(&name, fi, None, tsym.kind.is_callable())),
-                        };
-                        if bound != Some(target) {
-                            continue;
-                        }
-                    }
-                    let call = is_call(f.text(), toks, k);
-                    let enclosing = symbol_at_line(&f.analysis.symbols, line as u32)
-                        .map(|index| SymRef { file: fi, index: index as u32 });
-                    out.push(Relation {
-                        kind: if call { RelKind::IncomingCall } else { RelKind::Reference },
-                        from: Site { file: fi, line: line as u32, col: t.col, len: def.len },
-                        to: def,
-                        other: enclosing,
-                    });
+            }
+            let call = is_call(f.text(), toks, k);
+            let n = &mut per_kind[call as usize];
+            if *n > MAX_PER_KIND {
+                if per_kind.iter().all(|&n| n > MAX_PER_KIND) {
+                    break;
                 }
-                (!out.is_empty()).then_some(out)
-            })
-            .collect();
-
-        let mut truncated = false;
-        let mut per_kind = [0usize; 5];
-        for r in found.into_iter().flatten() {
-            let n = &mut per_kind[r.kind.index()];
-            if *n >= MAX_PER_KIND {
-                truncated = true;
                 continue;
             }
             *n += 1;
-            items.push(r);
+            let enclosing =
+                symbol_at_line(&f.analysis.symbols, line as u32).map(|index| SymRef { file: fi, index: index as u32 });
+            out.push(Relation {
+                kind: if call { RelKind::IncomingCall } else { RelKind::Reference },
+                from: Site { file: fi, line: line as u32, col: t.col, len: s.def.len },
+                to: s.def,
+                other: enclosing,
+            });
         }
+        out
+    }
 
+    fn calls_and_impls(&self, s: &Sought, rel: &mut Relations) {
+        let target = s.target;
+        let tsym = *self.sym(target);
         let f = &self.files[target.file as usize];
+        let named = name_starts(&f.analysis.symbols);
         let mut seen: HashSet<SymRef> = HashSet::new();
         let body_end = tsym.body_end.min(tsym.line + 5000).min(f.line_count() as u32);
         let mut chunk_cache: Option<(usize, Tokens)> = None;
@@ -769,7 +860,7 @@ impl Repo {
                 if !is_call(f.text(), toks, k) {
                     continue;
                 }
-                if f.analysis.symbols.iter().any(|s| s.name_start == t.start) {
+                if named.binary_search(&t.start).is_ok() {
                     continue;
                 }
                 let callee = f.text()[t.range()].trim_end_matches('!');
@@ -779,10 +870,10 @@ impl Repo {
                     continue;
                 }
                 if seen.len() > MAX_PER_KIND {
-                    truncated = true;
+                    rel.truncated = true;
                     break;
                 }
-                items.push(Relation {
+                rel.items.push(Relation {
                     kind: RelKind::OutgoingCall,
                     from: Site { file: target.file, line, col: t.col, len: callee.chars().count() as u16 },
                     to: self.sym_site(d),
@@ -791,21 +882,61 @@ impl Repo {
             }
         }
 
-        if !tsym.kind.is_callable() {
-            for &imp in self.symbols.impls(&name).iter() {
-                if many_defs && self.resolve(&name, imp.file, None, false) != Some(target) {
+        if !s.callable {
+            let mut found = 0;
+            for &imp in self.symbols.impls(&s.name).iter() {
+                if s.many_defs && self.resolve(&s.name, imp.file, None, false) != Some(target) {
                     continue;
                 }
-                items.push(Relation {
+                if found == MAX_PER_KIND {
+                    rel.truncated = true;
+                    break;
+                }
+                found += 1;
+                rel.items.push(Relation {
                     kind: RelKind::Implementation,
                     from: self.sym_site(imp),
-                    to: def,
+                    to: s.def,
                     other: Some(imp),
                 });
             }
         }
+    }
 
-        Relations { target, items, truncated, search_ms: started.elapsed().as_secs_f32() * 1000.0, exact: [false; 5] }
+    pub fn relations(&self, target: SymRef, clicked: Option<Site>) -> Relations {
+        let started = Instant::now();
+        let s = self.sought(target);
+        let mut rel = self.definition(&s, clicked);
+        let mut kept = Kept::default();
+        let mut first = 0;
+        while first < self.files.len() && !kept.full() {
+            let last = (first + SEARCH_CHUNK).min(self.files.len());
+            let found: Vec<Vec<Relation>> =
+                (first..last).into_par_iter().map(|fi| self.uses_in_file(fi as u32, &s)).collect();
+            found.into_iter().flatten().for_each(|r| kept.add(&mut rel, r));
+            first = last;
+        }
+        self.calls_and_impls(&s, &mut rel);
+        rel.search_ms = started.elapsed().as_secs_f32() * 1000.0;
+        rel
+    }
+
+    pub fn relations_again(&self, target: SymRef, clicked: Option<Site>, prev: &Relations, file: u32) -> Relations {
+        let started = Instant::now();
+        let s = self.sought(target);
+        let mut rel = self.definition(&s, clicked);
+        let mut kept = Kept::default();
+        let used = |r: &&Relation| matches!(r.kind, RelKind::Reference | RelKind::IncomingCall) && r.from.file != file;
+        let others = prev.items.iter().filter(used).map(|r| Relation { to: s.def, ..*r });
+        let (before, after): (Vec<Relation>, Vec<Relation>) = others.partition(|r| r.from.file < file);
+        let all = before.into_iter().chain(self.uses_in_file(file, &s)).chain(after);
+        all.for_each(|r| kept.add(&mut rel, r));
+        if prev.truncated || rel.truncated {
+            return self.relations(target, clicked);
+        }
+        self.calls_and_impls(&s, &mut rel);
+        rel.search_ms = started.elapsed().as_secs_f32() * 1000.0;
+        rel
     }
 
     pub fn refine(&self, rel: &mut Relations, uses: &[(u32, u32, u16)]) {
@@ -1111,5 +1242,96 @@ mod tests {
         assert_eq!(repo.search_text("atlas", 100).0.len(), repo.search_text("Atlas", 100).0.len() + 2);
         assert_eq!(repo.search_text("Rasterize", 100).0.len(), 0, "an uppercase letter makes it case-sensitive");
         assert!(repo.search_text("a", 3).1, "limit reached");
+    }
+
+    fn found(rel: &Relations) -> (Vec<Relation>, bool) {
+        (rel.items.clone(), rel.truncated)
+    }
+
+    #[test]
+    fn relations_after_one_file_changed_match_a_full_search() {
+        let start = [
+            ("src/a.rs", "pub fn run() -> u32 {\n    1\n}\n"),
+            ("src/b.rs", "pub fn helper() {}\n\nfn b() {\n    run();\n}\n"),
+            ("src/c.rs", "fn c() {\n    let v = run;\n    helper();\n}\n"),
+            ("src/d.rs", "fn d() {\n    run();\n    helper();\n}\n"),
+            ("src/e.rs", "pub fn helper() {}\n"),
+            ("src/y1.rs", ""),
+            ("src/y2.rs", ""),
+            ("src/y3.rs", ""),
+            ("src/y4.rs", ""),
+        ];
+        let mut repo = repo(&start);
+        let opts = ScanOptions::default();
+        let mut seed = 11u64;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % n as u64) as usize
+        };
+        let lines = ["    run();\n", "    let v = run;\n", "    helper();\n", "    other(run());\n", "\n"];
+        let mut checked = 0;
+        for step in 0..300 {
+            let path = ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"][roll(4)];
+            let at = file(&repo, path);
+            let mut text = String::new();
+            for _ in 0..roll(4) {
+                text.push('\n');
+            }
+            if path == "src/a.rs" {
+                text.push_str("pub fn run() -> u32 {\n    1\n}\n");
+            }
+            text.push_str(&format!("fn f{step}() {{\n"));
+            for _ in 0..roll(6) {
+                text.push_str(lines[roll(lines.len())]);
+            }
+            text.push_str("}\n");
+            let targets: Vec<(SymRef, Relations, usize, usize)> = ["run", "helper"]
+                .iter()
+                .flat_map(|name| repo.symbols.defs(name).into_owned())
+                .map(|sym| {
+                    let defs = repo.symbols.defs(repo.sym_name(sym));
+                    let here = defs.iter().filter(|d| d.file == at).count();
+                    (sym, repo.relations(sym, None), defs.len(), here)
+                })
+                .collect();
+            repo.replace_source(at as usize, &text, &opts);
+            repo.reindex_symbols();
+            for (sym, prev, total, here) in targets {
+                let defs = repo.symbols.defs(repo.sym_name(sym));
+                let now_here = defs.iter().filter(|d| d.file == at).count();
+                if !((here == 0 && now_here == 0) || (total == 1 && defs.len() == 1)) {
+                    continue;
+                }
+                let sym = if sym.file == at { defs[0] } else { sym };
+                let again = repo.relations_again(sym, None, &prev, at);
+                assert_eq!(found(&again), found(&repo.relations(sym, None)), "step {step}: {path}\n{text}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 300, "{checked}");
+    }
+
+    #[test]
+    fn a_search_stops_at_the_limit_and_says_it_was_cut() {
+        let many = format!("fn many() {{\n{}}}\n", "    run();\n    let v = run;\n".repeat(MAX_PER_KIND + 7));
+        let more = format!("fn more() {{\n{}}}\n", "    run();\n".repeat(20));
+        let repo = repo(&[
+            ("src/a.rs", "pub fn run() -> u32 {\n    1\n}\n"),
+            ("src/b.rs", &many),
+            ("src/c.rs", &more),
+            ("z1.rs", ""),
+            ("z2.rs", ""),
+            ("z3.rs", ""),
+            ("z4.rs", ""),
+            ("z5.rs", ""),
+        ]);
+        let run = repo.symbols.defs("run")[0];
+        let rel = repo.relations(run, None);
+        assert!(rel.truncated);
+        assert_eq!(rel.count(RelKind::IncomingCall), MAX_PER_KIND);
+        assert_eq!(rel.count(RelKind::Reference), MAX_PER_KIND);
+        assert!(rel.items.iter().all(|r| r.kind == RelKind::Definition || r.from.file == file(&repo, "src/b.rs")));
+        let few = repo.relations_again(run, None, &rel, file(&repo, "src/c.rs"));
+        assert_eq!(found(&few), found(&rel), "a cut search is searched again in full");
     }
 }

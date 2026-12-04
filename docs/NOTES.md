@@ -511,8 +511,14 @@ Text on demand
   made from the text it still has: `idents` (every identifier, for `may_contain`)
   and `threes` (every three bytes in a row, lower case, for `may_hold`). They can
   only say "not here". While a file has no filters both answer "maybe", which is
-  right: its text is in memory. Making them at the scan would cost every folder a
-  tenth of its load time for something only huge ones use.
+  right: its text is in memory. They are made only when text is let go; the
+  store makes its own copy in the background (see store.rs), so a cold open with
+  a cache costs the same before the first frame as one without.
+- The filters are made big and then folded (`fold`: the top half ORed into the
+  bottom half, which keeps every bit because a bit is `hash & (bits - 1)`) until
+  folding once more would fill more than `IDENT_FILL` (25%) or `THREE_FILL` (35%)
+  of the bits, and always until each is at most 1/16 of the text. A small file's
+  filters are a few words, not an eighth of its size.
 - `LOADED_BYTES` counts the text held by every folder; the app compares it with
   the budget (`page::text_budget`: 768 MB, or `CODE_CANVAS_TEXT_MB`) every two
   seconds, and a scan trims before it hands the folder over.
@@ -520,9 +526,9 @@ Text on demand
   the index is patched after every save without reading a file, and what draws a
   symbol's name does not read its file. `Symbol::name_start` still points into the
   text: the relations compare it with token offsets.
-- `Repo::warm` reads the text of files that were taken from the store, a batch at
-  a time, while the app is idle (`App::poll_background`, only for folders whose
-  text fits the budget): a moment after opening, a folder is as it was when every
+- The app warms the text of files that were taken from the store while it is idle
+  (only for folders whose text fits the budget), on the "text reader" thread
+  (`offload.rs`): a moment after opening, a folder is as it was when every
   file was read at the scan. Until then a file changed from outside has no "text
   before" to compare with, and the canvas goes to its top instead of to the line.
 - `ScanOptions::cache` is where what the scan finds is kept (`store.rs`);
@@ -531,7 +537,18 @@ Text on demand
 The phases are in "Loading a folder" in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - `scan` leaves **two cores free**: a scan of a huge folder must not starve the
-  window that shows its progress, or anything else on the machine.
+  window that shows its progress, or anything else on the machine. Every rayon job
+  of opening a folder (the scan, the imports, the layout, the store's preparation)
+  runs in the one pool of `in_open_pool` (cores minus two, threads "open N"); a
+  `par_iter` outside it would use every core.
+- A file is read with `read_bounded`: at most one byte more than the limit, so a
+  file that grew after the walk measured it is still found too large without being
+  read whole. Text is made from the bytes in place (`into_text`), and
+  `normalise_owned` keeps the buffer when there is no `\r` and no tab (the usual
+  case: one pass to find the lines); otherwise `spread` copies it once, run by run.
+- The load is one parallel pass that yields each file and what the store had for
+  it (`store::Found`), unzipped into two vectors; kept imports are moved, never
+  cloned.
 - `Found` carries the file size only when the directory listing gives it for free.
   It does on Windows; asking again costs one system call per file, which adds up
   to seconds. Elsewhere no extra call is made either. `read_sized` then reads the
@@ -584,17 +601,36 @@ without reading the files that did not change.
   between two builds of the same version**, or an old record will be believed.
 - A file under `WHOLE` (512 MB) is read in one go, which is three times faster
   than fetching its records one by one; a bigger one never is.
-- Layout of the file: the header, one record per file, then a table (path, stamp,
-  where its record is) and, last, where the table starts. Records are written as
-  they are made, `BATCH` files at a time, and read one by one with positional
-  reads from any thread: neither side ever holds the whole file, which for a huge
-  folder is gigabytes.
-- The imports of a file are kept with it, already resolved to file numbers. They
-  are reused only when the set of files is exactly the same (`same_files`, a hash
-  of every path): with a file more or less, what a path resolves to may differ,
-  and every file's imports are worked out again, which reads every file.
-- `keep` writes after a scan in which anything was read, and otherwise only
-  touches the file, so `page::forget_old_scans` knows it is in use.
+- Layout of the file: the header, one record per file (its file part, then its
+  imports part), then a table and, last, where the table starts. The table is every
+  path in one string (sorted by bytes) and, per file, where its path ends, its
+  stamp, where its record is and the length of both parts (`ENTRY`, 36 bytes; a
+  file part of length 0 is a file with no record, such as an unreadable one).
+  `Kept::find` is a binary search over `&str`; nothing is allocated per entry.
+- Counts read from a record are checked against the bytes left (`In::count`)
+  before anything is reserved, so every vector is made at its exact size.
+- The imports of a file are kept with it as numbers in the table (its rank by
+  path), with the lookups that resolving them made (`FileDeps::asked`: a hash of
+  each path asked of `Index::find` and each Java name asked of the Java table).
+  `settle` maps them to the new file numbers; a file added or removed only drops
+  the imports of the files that asked for one of its keys (`deps::path_keys`), and
+  only those are worked out again. A link to a file that is gone drops them too.
+- Writing is in two steps so nothing of it holds up the first frame for long:
+  `prepare` (on the scan thread, before the folder is handed over) sorts the files
+  and encodes only the records that changed; `Pending::write` (after `Loaded` is
+  sent, inside the open pool) copies the unchanged records byte for byte from the
+  old file, adds the imports, writes to `<name>.unfinished-<pid>` and renames it over the old one.
+  If the old file changed in between (its size or time), nothing is written. When
+  every file came from the store and none was added or removed, it only touches
+  the file, so `page::forget_old_scans` knows it is in use.
+- A new record's two filters are the last thing in it. `prepare` leaves them out
+  when the file's text is held and it has none yet; `write` makes them in batches
+  of `BATCH` files in parallel by reading each file again (`scan::filters_on_disk`,
+  bounded like the load). If the file now has another line count or is too large,
+  it gets empty filters, which answer "maybe", so search reads the text instead.
+  This keeps `filters` (about a second of CPU on 900 MB) off the first frame.
+- The records a cold open encodes are held until they are written: for a folder
+  of hundreds of megabytes of text that is under the size of the store file.
 - A record that does not decode is a file that is read. Nothing here can make the
   scan fail.
 
@@ -775,7 +811,8 @@ tokens, 12-byte file-relative instances) is in "Rendering" in
 - `EVICT_AFTER` = 300 frames an unused cache entry survives.
 - `TextLayer::clear` exists for theme changes: colours are part of the shaped
   text. `TextLayer::drop_page` forgets a page's chunks; the app calls it when a
-  page closes and before it shows new contents of a file.
+  page closes. `drop_file` and `drop_file_chunks` forget one file's chunks (and its
+  line numbers), so an edit or a save does not shape the other files again.
 - `CodeStrip` (the rest of a long line) draws the chunk the canvas already shaped
   once more per row, at the same zoom, with the row as its bounds: the glyphs
   and colours are the canvas's own. It goes with the interface text, after the
@@ -2105,10 +2142,17 @@ app's own tokenizer does not know (`Lang::Plain`), or every language with
   same line had before, takes the rest of the old lines as they are: typing in a
   long file tokenizes a line or two. The state is shared between equal lines, so
   keeping it per line is cheap.
-- **No flicker while typing.** `App::after_edit` sends the edited file as urgent
-  and waits for it up to `EDIT_WAIT` (8 ms) before the frame is drawn (`wait`; the
-  work is still on the other thread). Late, the file shows the app's tokens for a
-  frame or two. Other results that arrive meanwhile go to `backlog`.
+- **No wait while typing (W2-G).** `App::after_edit` sends the edited file as urgent
+  with `ask_after_edit` and never waits: the result comes through `take` in
+  `paint_grammars`, and the worker's `fresh` flag (read in `poll_background`) asks
+  for the redraw. Meanwhile `TokenCache::carry` keeps the grammar colours of the
+  lines the edit did not touch and colours only the edited lines with the app's own
+  tokenizer, so nothing flickers; a partial result is merged with what is carried
+  (`paint_over`) and only chunks whose lines differ are shaped again. A result for
+  an older serial than the one painted is left out.
+- `ask_after_edit` passes `same` = (old serial, lines kept in front, lines kept at the
+  end): `known_hashes` reuses the memo's hashes for those lines and hashes only the
+  changed range.
 - `flying` remembers which version of which file is being worked on, so a file
   asked again every frame is sent once; a finished one is forgotten there.
 - **Scopes to kinds** (`rule_of`): the innermost scope that one of `RULES` fits
@@ -2416,8 +2460,10 @@ app's own tokenizer does not know (`Lang::Plain`), or every language with
   round trip, so nothing is lost on save.
 - `Page::editors` keeps files with edits in memory until saved, so leaving a file
   does not lose what was typed.
-- **`Page::show_edit`, `Page::reload_file`, `Page::file_made` and `Page::file_gone`
-  expect the caller to drop the page's cached text first** (`TextLayer::drop_page`).
+- **`Page::show_edit`, `reload_file`, `file_made` and `file_gone` expect the caller
+  to drop the file's cached text first** (`TextLayer::drop_file`, or `drop_page`).
+  `Page::show_typed` returns `Shown`: the chunks to drop (`drop_file_chunks`), or none
+  for the whole file (`drop_file`); a file with a wrap drops all of its chunks.
 - `show_edit` clears the selections (symbols and lines of that file moved, so what
   pointed at them is stale); the other three select the same names again.
 - **One file at a time.** A change of one file costs that file and the folders
@@ -4050,8 +4096,9 @@ Configuration carries no comments either; what they said:
   drag, so some polling is needed.
 - Background work (`poll_background` busy) still redraws at 10 Hz while it runs; it does not
   report which of its parts changed what is shown.
-- The script step `frames` logs how many frames were drawn since the last one;
-  canvas/idle-no-frames.scn uses it.
+- The script step `frames` logs how many frames were drawn since the last one and
+  the slowest of them (build and render, ms); canvas/idle-no-frames.scn and
+  edit/typing-latency.scn use it.
 
 
 ## W1-F: bounded frame work (implementation handoff)
@@ -4088,9 +4135,300 @@ and compare update_bench plus whole-repository zoom-out frame costs before/after
 Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
 culling only after coordinating the extra caller/culling regions with the owner.
 
+
+## Text read and let go off the UI thread (W2-A)
+
+- `offload.rs` owns one "text reader" thread at below-normal priority. The UI thread only plans
+  (`Repo::warm_plan`, `Repo::warm_job`, `Repo::held_text`) and applies (`Repo::put_text`,
+  `Repo::give_up_text`, `Repo::set_filters`); reading, normalising, choosing what to let go
+  (`scan::pick_victims`), building the two filters and freeing the strings happen on the thread.
+- Each answer carries the file's `serial`: a file replaced in between (edit, reload, rescan) has a
+  new serial and the answer is dropped. Text is let go only if the file was not used since it was
+  picked (`used` unchanged).
+- `TextWork::step` spends at most 1 ms per loop turn applying answers and letting go; if work is
+  left it wakes the loop again instead of waiting for the 100 ms tick.
+- In flight: files on screen at most 512 (they go first), warming at most `Page::warm_batch` (256)
+  files and 64 MB by the sizes the store knows.
+- Drawing never reads a file. While the renderer runs, `TokenCache::defer_cold` makes `chunk` give
+  blank tokens (not kept) for a file without text and remember it; at the text level a file without
+  text is not shaped and only its card shows. `App::poll_background` takes those files
+  (`take_cold`) and asks for them first; when one arrives the canvas redraws. Other callers of
+  `TokenCache::chunk` (file view, hover) still read on demand. Files drawn at the text level are
+  touched (`SourceFile::touch`) so their text is the last to be let go: shaped chunks do not read
+  the text, and without the touch a file on screen could lose it and blink while it is read again.
+- A dropped or copied file is checked on its own thread (`DropChecks`): `is_file` and
+  `git check-ignore` run there; the notice and the media player follow when the answer comes.
+- The longest stall of the UI thread (from `new_events` to the end of `about_to_wait`) is logged at
+  debug level every 10 s (`Stall`).
+
+
+## W2-E: text shaping and long-line indexing (partial implementation handoff)
+
+Confirmed cl-render#8/#17, cx-render#14/#15/#16 and cx-editor#7 against this
+worktree. The atlas-trim and cache-aging portions of cl-render#14/#17 were
+already fixed by W1-F: maintenance runs every 60 window frames in end_frame.
+
+- Text shaping now shares the existing shaped-count allowance across prepare
+  calls and overlay measurement until end_frame resets it. Code, number buffers,
+  and labels all consume the same 12-operation allowance on cache misses.
+  Hits consume nothing. Deferred work sets pending; missing token input alone
+  does not request an endless redraw. Deferred label measurement temporarily
+  estimates width as character count times font size; exact cached metrics
+  replace it once shaped. Empty vertical clips and empty code horizontal clips
+  are rejected before code shaping, preserving a separately visible gutter.
+- File-tab lines longer than 4096 bytes use character-to-byte checkpoints every
+  256 Unicode scalar values and cache their total character count. SourceFile's
+  existing unique serial invalidates the index after replacement. The egui
+  cache retains at most 256 long rows from the current file revision; changing
+  files/revisions or reaching that cap discards previous indices. A retained
+  slice decodes at most 255 prefix characters plus the requested output. The
+  first index construction for a line/revision still scans the whole line.
+- Tests added: shared shaping allowance and reset; indexed/slow slice equality
+  for ASCII, multibyte, empty, checkpoint, and beyond-end cases; index reuse,
+  revision invalidation, and row-cache cap.
+
+Dynamic geometry (cl-render#8/cx-render#15) is now cached in SceneGpu: prepare
+hashes the view rect, LOD, theme revision, a generation counter bumped by
+blocks_changed/relaid (and so card_changed), TokenCache::revision (new, bumped by
+paint, set_painter, reset, forget_file, clear, eviction and every chunk made),
+and, for each visible file, its index, slot, serial, rect, wrap presence and
+visible line ranges. An unchanged key skips generation and the buffer write. A
+frame that makes new chunks bumps the revision, so the next frame regenerates once
+more and then settles. The key uses the exact camera, not a quantised one.
+
+Still outstanding: glyphon prepare reuse (cl-render#17) and renderer pane/canvas
+culling (cx-render#14) need call-site edits in canvas-render/src/lib.rs, outside
+W2-E's regions; update_bench steady-frame case not added. No timing measured.
+
+Verifier: run canvas/search/edit QA (cold split panes, deferred label placement,
+line numbers, pending draining to idle, theme switch, grammar paint, file edits
+while zoomed at Lines LOD). The shaped-count field is cumulative within a window
+frame, so a caller summing per-pane snapshots will overcount. Benchmark 10 KB/1 MB/
+10 MB long lines at the start and far right, then edit and switch files.
+
+## W2-F overlay work package (2026-12-04)
+
+Confirmed cx-render#6/#7/#8/#9 and cl-render#9/#10/#11 against the worktree code. No finding was discarded as false.
+
+Implemented within overlay.rs and the lens area of ext/views.rs:
+
+- Visible-node traversal drives diagnostic, decoration and lens lookup through the existing normalized absolute-path maps. Host and application-owned decorations both remain visible. Paths are resolved from current layout nodes, avoiding stale numeric file IDs after renames or reloads.
+- Lens responses sort by line/column once and retain line-group ranges. Rendering binary-searches those groups against visible display-line ranges, including diff row mapping. Decorations reject off-screen rows before reading/counting their text, but still enumerate annotations within each visible file.
+- Relation indexes rebuild with build_curves, whose existing callers invalidate on selection, relation and layout changes. The single active-page cache maps file groups to layout anchors so collapsed-folder chips survive. Visible anchors select relation indices; sorting/deduplication preserves relation ordering. The build fallback also refreshes when curves_dirty is set.
+- Commit changes are indexed by path on first use after the page/commit hash/file count changes. Commit files are immutable after poll_commit replaces the loading vector; working-tree changes use GitState::change and its existing sorted lookup. The intermediate repository-wide marked vector is gone. This cache retains only the active commit and clears on leaving commit view.
+- Label and chip collisions use a uniform screen grid. Fitted label results use a 512-entry LRU cache. Cache misses use Unicode-safe binary search instead of decrementing the prefix one character at a time. Exact font-size and width bits remain in the fit key; this does not implement shared shaping buckets.
+
+Remaining scope boundaries:
+
+- cl-render#9 remains open. Ready owns Repo/Layout/Deps directly, and app.rs clears curves_dirty immediately after synchronous build_curves. A safe worker/result lifecycle and dependency revision need Page ownership/invalidation and app redraw polling changes, which W2-F is not allowed to edit. No pointer/length heuristic substitutes for a dependency revision.
+- cl-render#10 is partially addressed. TextLayer exposes measure only, not glyph advances; shaping buckets, TextArea scaling and cumulative glyph advances require canvas-render/src/text.rs, owned by W2-E/W2-G. Binary-search fitting is the audit's fallback, not the complete PLAN spec.
+- cx-render#7 is partially addressed. Lens grouping and visible-range queries are implemented. Decoration per-line indexes require updates in ext/mod.rs (host messages and set_own_decorations), outside this package. Normalized lens titles still use plain_title for visible groups.
+- update_bench.rs is outside the listed write scope and belongs to canvas-render, which cannot depend on the application overlay module. No benchmark case was added there. The extension lookup test seeds 10,000 off-screen map entries; this is a regression test, not a measured performance result.
+- decorations_under in ext/mod.rs now has only its existing test caller. The verifier should remove it or gate it with cfg(test) if dead_code is reported; that producer file was not edited here.
+
+Validation: ran rustfmt directly on the two changed Rust files and git diff --check. Did not invoke Cargo, build, execute tests, launch the app, or commit, per task instructions. Added seven unit tests: collision-grid equivalence to linear placement, Unicode fitting/probe bound, fit-cache LRU eviction, relation file grouping/replacement, commit cache refresh, lens grouping/order, and per-file extension lookup/removal with off-screen entries.
+
+Verifier: run workspace formatting/clippy/tests; exercise canvas labels, multi-column/wrapped/diff lenses, collapsed-folder relation chips, rename/reload, switching commits and pages, and both host/application-owned decorations. Measure fixed-viewport overlay cost with growing off-screen annotation and commit counts. Confirm relation invalidation when extension results replace an existing selection. No runtime or performance improvement has been measured in this package.
+
+
+## W2-I: command lifetime, bounded incoming sharing, relay promotion
+
+Static inspection confirmed cl-robust#7/#9 and cx-robust#7/#9/#10/#11/#14/#16.
+No finding was discarded as false. This patch is partial within the assigned regions.
+
+- The ordinary git read/step runners and interactive rebase now use a deadline-aware
+  process runner. Local commands default to 30 seconds; fetch/pull/push/clone/ls-remote
+  default to 120 seconds. Positive HAWK_GIT_TIMEOUT_SECS and
+  HAWK_GIT_NETWORK_TIMEOUT_SECS environment settings override those defaults.
+  Git commands disable terminal and GCM prompts. The runner drains stdin/stdout/stderr
+  concurrently, limits each output stream to 256 MiB, and includes pipe completion in
+  its deadline. Windows commands start suspended and enter the existing kill-on-close
+  job before resuming. Job-assignment failure terminates/reaps the child and fails the
+  operation. Unix commands use a process group, terminated on runner completion.
+- Commit-message generation uses the same runner, including whole-tree cleanup on
+  timeout and error. Its existing 120-second deadline is retained.
+- git::cancel(root) signals all currently registered runner commands for that root.
+  UI buttons/page-close wiring and persisted timeout settings were not added: those
+  require regions outside W2-I. The cancellation entry point has a temporary
+  dead-code allowance until that integration is authorized. Direct git child paths
+  for blob batches, partial patches, checkout pathspec input, and ignored paths still
+  use their existing waits; their migration requires coordination of additional
+  runner call-site regions (including W1-D's blob/ignored-path regions).
+- Codex records are read through take(LONGEST_LINE + 1). Oversized records are
+  discarded through their newline, including across polls, before parsing resumes.
+- Existing sharing wire limits already reject oversized frames and inflated payloads.
+  Incoming queued messages now reserve a conservative byte charge (eight times their
+  JSON encoding size plus 128 bytes), including metadata. Limits are 64 MiB per peer
+  and 256 MiB across sessions; a single message above its peer budget is rejected.
+  Readers back off when queues are full and fail after 20 seconds without capacity.
+  Charges are released when processed or dropped, including receiver disconnection.
+  Polling handles at most 64 events or 4 milliseconds between events before yielding.
+  A single event can still exceed that time budget, particularly a guest handshake.
+- Relay control writes clone the socket under the room-state lock and write after
+  releasing it. Separate per-room writer guards serialize control lines without
+  making an unresponsive room hold up another room's state operations. Promotion
+  atomically rechecks the active guest limit and explicitly rejects excess waiting
+  guests; clone failures cannot create untracked active links.
+- cx-robust#10 remains open: moving snapshot preparation to a worker requires
+  immutable document storage and supporting edits at mutation sites beyond the
+  listed snapshot/poll regions. Scope expansion was requested but not approved.
+  The synchronous welcome/snapshot implementation is unchanged.
+
+Added tests cover stalled child timeout, cancellation and repository isolation,
+stdin/stdout/stderr completion, prompt guards, bounded records and oversized-record
+continuation across polls, incoming queue accounting and metadata, arithmetic limits,
+and a 33rd guest queued before the first 32 are promoted.
+
+Validation here: direct rustfmt on the five changed Rust files, without recursing
+into child modules, and git diff --check. No Cargo, compilation, test execution,
+app launch, QA, or before/after measurements were performed, as instructed.
+Verifier: run workspace formatting/clippy/tests; exercise git QA only against TEST,
+share QA, a stalled credential helper and a .cmd shim spawning a descendant; verify
+both parent and descendant termination and subsequent git reuse. Stress incoming
+metadata/file floods, a host that stops reading relay control, and concurrent room
+operations. Measure queue memory and polling latency. Snapshot latency and UI
+cancellation remain explicitly incomplete pending the scope decision above.
+
 ## Test helpers spawn console programs without a window
 Every console program a test starts (git in the git.rs test repos, cmd mklink in the
 extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
 run from an agent or an IDE, so a child without the flag gets a brand-new console, which
 Windows hands to Windows Terminal: each spawn opened an empty terminal window on the
 user's screen. Production spawns of console programs already set the flag.
+
+
+## W2-C: layout without full rebuilds
+
+- The scan's folder tree finds a child folder by checking the last one first (files mostly come
+  in path order), then a map from folder path to its place. Before, each part of each path
+  searched all its siblings.
+- `Skyline::raise` splices the new segment in place. It binary-searches the covered
+  segments and merges only with its two neighbours. Before, it built and sorted a new Vec
+  on every placement. A test compares it against the old sorted rebuild on random input.
+- Folders with more than `BAND_MIN` (256) children have a `Band`: their children sorted
+  by their offset's top, plus each child's bottom and a running maximum of the bottoms.
+  `visit_visible` and `hit` binary-search the band for the rows a view or point can
+  touch. The offsets are relative to the parent, so moving a folder does not stale its
+  band. `finish` builds every band, and `resize_file` rebuilds the band of each folder
+  it packs again. `visit_visible` keeps the walk's order and calls `f` exactly as before.
+- `Layout::refilter(repo, filter, dirty)` handles collapse, expand, hide and show, and a
+  change of `only_files` from one set to another, without laying out everything. It
+  compares the filter with the one the layout was made with (`laid`). The folders on the
+  way to each change are laid out again. A folder that folded, unfolded, hid or showed
+  is laid out whole (`fresh`). Everything else is kept through `Relay`, as for
+  `insert_file`.
+  - It returns `None` for a change of order outside those folders, or for `only_files`
+    turning on or off; the caller then lays out everything.
+  - `dirty` names a saved file. Its card is laid out again even where the rest is kept.
+- `Page::refilter` (from `App::relayout` and the hide action in the churn watch) uses
+  `Layout::refilter`, then `SceneGpu::moved`. `moved` is the second half of `relaid`
+  (frames, blocks moved by `from`, origins), without a new slot. `Page::relayout` stays
+  the full rebuild for wrap and line-number changes, sync_diff and arranging.
+- `resize_file` works with a filter on. It refuses only when the filter differs from the
+  layout's own (`shows_as_laid`). When it refuses inside a card update,
+  `card_changed` tries `refilter` with the file as `dirty` before a whole layout.
+- Saving inside a folded folder adds the file's line difference to the folder's sum,
+  using `inner_lines` (the line count each file had when the layout last saw it). It no
+  longer walks all the folder's files.
+- Wrapping is kept in a map from `SourceFile::serial()` to a weak `Arc<Wrap>`. The width is
+  the constant `MAX_COLS`, and every reload or edit makes a new serial, so the serial
+  stands for file, width and revision. Dead entries are swept whenever the map's size
+  reaches a power of two (from 64 up).
+- update_bench measures four new cases, each compared with a whole layout under
+  `--check`: collapse one folder, a save inside it, expand it again, and a filter change
+  and save with a filter active.
+- On the cargo registry (53k files, 62k boxes) collapse takes about 17 ms and expand about 17 ms, against a whole layout of 71 ms plus a new scene of 82 ms. The 5 ms target is not met. Relay still walks every kept node once (Flat::keep, the old-to-new map, finish and the bands). A filter change takes 0.8 ms (whole layout 21 ms), and a save with a filter active takes 0.24 ms.
+
+## Incremental deps, symbols and relations (W2-D)
+- deps: `update_files`, `insert_file` and `remove_file` swap only the changed files' edges
+  (`replace_edges`): the edge list, `by_to` and the per-target counts are rebuilt by one
+  linear merge, and cycles are found again only in a region: the old cycles of changed
+  files that lost an edge inside their cycle, plus, for each changed file with a new edge
+  whose target reaches back to it, the files on both its forward and backward walk. A new
+  cycle spanning several old ones must contain such an edge, so the region is a union of
+  whole old and whole new cycles; Tarjan runs on it alone and its cycles get fresh ids
+  (`next_cycle`), so `Deps` compares cycles as partitions (custom `PartialEq`), not by id.
+- The Java/Kotlin suffix index lives in `Deps::java` (FxHash of the path suffix, with a count;
+  only count 1 resolves) and is kept up to date on insert/remove instead of rebuilt per update.
+  The path index uses FxHashMap. `naming()` only rescans importers whose language can point
+  at the target (Python only at .py, Java/Kotlin only at Java/Kotlin, JS/C/Rust at anything).
+- Tests compare the incremental path with a full build after random edits (fixed seeds):
+  `edges_swapped_one_file_at_a_time_match_the_graph_built_again` and
+  `random_edits_made_and_deleted_files_match_everything_built_again` (files made, typed in,
+  written and deleted in TS, Java, C, Python and Rust).
+- Symbol index: a file's names are taken out and put back as one sorted batch (`take_all`,
+  `put_all`), merged into the sorted `added`/`gone` lists, instead of one Vec insert each
+  (quadratic for big files). The full build runs on the scan pool, not the global one.
+- Relations: the repo-wide search runs in chunks of 1024 files and stops once references and
+  incoming calls both passed `MAX_PER_KIND`; each file stops at MAX+1 of a kind; giving the
+  same items and `truncated` as before. Definition checks use a sorted list of name starts
+  (binary search) instead of a scan over the file's symbols per occurrence. Implementations
+  are capped too. After a save, a selection whose name the saved file neither defines nor
+  stops defining (or that has exactly one definition before and after) keeps the uses found
+  in the other files and searches only the saved file again (`relations_again`); a cut,
+  exact (language-server) or otherwise changed selection is searched again in full. The
+  search stays on the UI thread: `Repo` is owned by the page and not shared with workers.
+- `on_disk_changes`: the watcher's batches are sorted out (is_file, exists, `git
+  check-ignore`) on a "disk looks" worker thread (app/disk_looks.rs); the frame loop takes
+  the answers in. Direct callers (saving over a changed file, sharing, branch switch end,
+  follow again) still take the change in at once, since they act on it right after.
+
+
+
+
+## Extension host: edits, settings, file operations, activation, ccres (W2-H)
+
+- Document edits reach the host once per frame and per document. After the first full text the app sends one range (UTF-16 offsets, plus the old length) when under half of the text changed; the host answers `resync` if its text has another length, and the next edit is sent whole. When the outgoing queue holds more than 1,000 messages the pending edits wait and go out as one full sync.
+- `configuration.update` reads the file again, refuses to write when it cannot be parsed, and writes a temp file then renames it.
+- `applyWorkspaceEdit` sends create, delete and rename to the app (`fileOps`), which does them only in a trusted folder, inside the open folders and never in `.git` or the app's own folders. A file created that way is not a document open in the app, so text edits to it are still refused by the write check.
+- An activation that does not finish in 10 s is marked failed and the queue goes on.
+- `ccres` is an asynchronous protocol served from a worker thread; files over 256 MB are refused (413). Node tests: `node --test crates/code-canvas/exthost`.
+
+
+## The dynamic scene key includes whether a file has its text
+The off-thread reader (offload.rs) hands a file its text without changing its serial, and a
+cold file draws blank tokens without touching the token cache revision. The dynamic
+geometry key therefore hashes `has_text()` per visible file; without it, a card drawn blank
+before its text arrived kept its blank geometry until something else moved.
+
+## W2-G: the keystroke path
+
+- **The edited lines only.** `Editor` records the range its edits touched since the
+  last `take_touched` (first line, lines kept at the end, the total before), and
+  `shown`, the serial of the file the canvas shows for it. When the canvas file is
+  still that one, `Page::show_typed` (only `after_edit`; `show_edit`, for its other callers,
+  still takes the whole text) maps the range to the
+  file's lines (the file may
+  lack the editor's last line when it is empty: `normalise` drops it) and calls
+  `Repo::splice_lines`; anything else (another serial, an edit at the end that
+  changes that last empty line, a note, numbers, a fold, a byte order mark, too
+  many lines) takes the whole text again with `replace_source`, as before.
+- `Repo::splice_lines` splices the text, the line starts and `max_cols` (the whole
+  maximum again only when the widest line was removed), and `syntax::respliced`
+  tokenizes from the start of the edited chunk until past it; when the line count is
+  the same it keeps going until the state matches the old chunk's, so blocks and
+  comment flags are exact, otherwise later ones are moved from the old ones.
+  Symbols and `impl` lines are moved by the line and byte delta; names that start
+  inside the edited lines are left out until the analysis comes back. The bloom
+  filters are emptied ("may hold anything"), so search and grep read the file.
+  `root` becomes `None`: the edited text must never be dropped and read from disk.
+- **Analysis on a worker** (`analyser.rs`): `after_edit` sends the text, keyed by
+  page, file and serial; the thread keeps only the latest per file, runs
+  `scan::analysed` (the full `syntax::analyze` and `keep_names`) and wakes the UI.
+  `poll_background` (`take_edit_analysis`) installs it with `Repo::take_analysis`,
+  which refuses a result for another serial; the chunks whose comment flag changed
+  are dropped from the token and text caches, the bars are written again and
+  `symbols_stale` runs the symbol index and the imports as before (700 ms after
+  typing; that step is still on the UI thread).
+- **Save All** (`save_some`) takes the texts first, writes them with
+  `files::write_atomic` on up to eight scoped threads and joins them before going
+  on (git, quitting and autosave rely on the files being written when it returns),
+  then registers each write with the watcher (`Watcher::wrote`), reads each file
+  back once and refreshes git once per page.
+- `canvas-render/examples/update_bench.rs` measures "typing a character in place"
+  (the splice) and a 20000-line file (the whole text again against the splice).
+
+## Untrusted folders still learn which npm scopes are private
+
+The W1-D hardening stopped reading a project's `.npmrc` when the folder is not trusted, so a token or registry URL written there is never used. That also dropped the `@scope:registry=` lines, and packages of a private scope were then looked up on the public registry, which leaks the internal package names. Now `NpmConfig::read` always walks the project files; for an untrusted folder it only calls `hold_scopes`, which records each scope and its registry in `held`. `source()` answers `NoToken` for a held scope that has no trusted entry, so the hint shows "private registry" and nothing is contacted. Tokens, `registry=` and every other key in an untrusted file stay ignored.
+A project `.npmrc` line whose value cannot be used (a `${VAR}` it is not allowed to expand) is skipped and leaves an earlier token for the same registry in place, so a trusted project that writes `//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}` keeps using the token from the user's own file. Only the user's file may drop its own earlier token that way. The QA runner writes that user file (`user.npmrc` of the run) for `registry: on`, and `hints-menu-and-updates` trusts its folder first; trusting a folder reads its dependencies again.

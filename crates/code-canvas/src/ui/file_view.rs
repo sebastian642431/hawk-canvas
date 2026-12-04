@@ -230,7 +230,15 @@ fn code(
     let mut lines: Vec<Line> = (first..last.max(first))
         .map(|row| {
             let all = f.line(row);
-            let text: Vec<char> = all.chars().skip(c0).take(c1 - c0).collect();
+            let (text, len) = if all.len() > 4096 {
+                let index = ui.data_mut(|data| {
+                    let cache = data.get_temp_mut_or_default::<LongLines>(egui::Id::unique("file view long lines"));
+                    cache.index(f.serial(), row, all)
+                });
+                (index.slice(all, c0, c1), index.len)
+            } else {
+                (all.chars().skip(c0).take(c1 - c0).collect(), all.chars().count())
+            };
             let number = match &f.numbers {
                 Some(numbers) => numbers.get(row).copied().filter(|&n| n > 0),
                 None => Some(row as u32 + 1),
@@ -240,7 +248,7 @@ fn code(
                 row,
                 kinds: vec![theme::kind_index(canvas_core::TokenKind::Ident) as u8; text.len()],
                 text,
-                len: all.chars().count(),
+                len,
                 number,
                 tint,
             }
@@ -472,6 +480,58 @@ fn code(
     }
 }
 
+#[derive(Clone, Default)]
+struct LongLines {
+    serial: u64,
+    rows: std::collections::HashMap<usize, std::sync::Arc<ColumnIndex>>,
+}
+
+impl LongLines {
+    fn index(&mut self, serial: u64, row: usize, text: &str) -> std::sync::Arc<ColumnIndex> {
+        if self.serial != serial {
+            self.rows.clear();
+            self.serial = serial;
+        }
+        if let Some(index) = self.rows.get(&row) {
+            return index.clone();
+        }
+        if self.rows.len() >= 256 {
+            self.rows.clear();
+        }
+        let index = std::sync::Arc::new(ColumnIndex::new(text));
+        self.rows.insert(row, index.clone());
+        index
+    }
+}
+
+struct ColumnIndex {
+    bytes: Vec<usize>,
+    len: usize,
+}
+
+impl ColumnIndex {
+    const STEP: usize = 256;
+
+    fn new(text: &str) -> Self {
+        let mut index = Self { bytes: Vec::new(), len: 0 };
+        for (col, (byte, _)) in text.char_indices().enumerate() {
+            if col % Self::STEP == 0 {
+                index.bytes.push(byte);
+            }
+            index.len = col + 1;
+        }
+        index
+    }
+
+    fn slice(&self, text: &str, from: usize, to: usize) -> Vec<char> {
+        if from >= self.len || to <= from {
+            return Vec::new();
+        }
+        let checkpoint = from / Self::STEP;
+        text[self.bytes[checkpoint]..].chars().skip(from % Self::STEP).take(to - from).collect()
+    }
+}
+
 fn header(
     ui: &mut egui::Ui,
     st: &mut UiState,
@@ -601,5 +661,40 @@ fn say(ui: &mut egui::Ui, body: Rect, text: &str, button: Option<(&str, Action)>
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, pal().text);
     if resp.clicked() {
         actions.push(action);
+    }
+}
+
+#[cfg(test)]
+mod long_line_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_slices_match_character_slices() {
+        for text in [String::new(), "x".repeat(10_000), "aé🙂中\t".repeat(10_000)] {
+            let index = ColumnIndex::new(&text);
+            assert_eq!(index.len, text.chars().count());
+            for from in [0, 1, 255, 256, 257, 9_999, index.len, index.len + 1] {
+                for width in [0, 1, 257, 1000] {
+                    assert_eq!(
+                        index.slice(&text, from, from + width),
+                        text.chars().skip(from).take(width).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_reuses_a_revision_and_replaces_stale_rows() {
+        let mut cache = LongLines::default();
+        let first = cache.index(1, 0, "old");
+        assert!(std::sync::Arc::ptr_eq(&first, &cache.index(1, 0, "old")));
+        let next = cache.index(2, 0, "new content");
+        assert!(!std::sync::Arc::ptr_eq(&first, &next));
+        assert_eq!(next.len, 11);
+        for row in 1..=256 {
+            cache.index(2, row, "x");
+        }
+        assert!(cache.rows.len() <= 256);
     }
 }

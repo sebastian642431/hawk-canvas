@@ -1,7 +1,6 @@
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -208,38 +207,12 @@ fn run(invocation: &Invocation, root: &Path, request: &str) -> Result<String, St
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let name = invocation.program.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut child = command.spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
-    let mut stdin = child.stdin.take();
-    let request = request.to_string();
-    let feed = std::thread::spawn(move || {
-        if let Some(stdin) = stdin.as_mut() {
-            let _ = stdin.write_all(request.as_bytes());
-        }
-    });
-    let drain = |mut pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    };
-    let out = child.stdout.take().map(|p| drain(Box::new(p)));
-    let err = child.stderr.take().map(|p| drain(Box::new(p)));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > LIMIT => {
-                let _ = child.kill();
-                return Err(format!("{name} did not answer in {} seconds", LIMIT.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(60)),
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    let _ = feed.join();
-    let joined = |h: Option<std::thread::JoinHandle<String>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let (printed, complaints) = (joined(out), joined(err));
+    let output =
+        crate::git::process_output(&mut command, Some(request.as_bytes().to_vec()), LIMIT, &Default::default())
+            .map_err(|e| format!("{name}: {e}"))?;
+    let status = output.status;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let complaints = String::from_utf8_lossy(&output.stderr);
     if !status.success() {
         let why = [complaints.trim(), printed.trim()].into_iter().find(|t| !t.is_empty()).unwrap_or("it failed");
         let tail: Vec<&str> = why.lines().rev().take(3).collect();
@@ -251,7 +224,7 @@ fn run(invocation: &Invocation, root: &Path, request: &str) -> Result<String, St
             let _ = std::fs::remove_file(file);
             text
         }
-        None => printed,
+        None => printed.into_owned(),
     };
     let message = clean(&answer);
     if message.is_empty() {

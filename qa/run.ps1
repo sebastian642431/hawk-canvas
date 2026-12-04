@@ -154,7 +154,11 @@ foreach ($variable in 'CODE_CANVAS_REGISTRY', 'QA_NPM_TOKEN') { Remove-Item "Env
 if ($head.ContainsKey('registry')) {
     $port = Get-Random -Minimum 20000 -Maximum 40000
     $fakeArgs = @('-I', (Join-Path $PSScriptRoot 'fake\registry.py'), $port, $Work)
-    if ($head['registry'] -eq 'no-token') { $fakeArgs += 'no-token' } else { $env:QA_NPM_TOKEN = 'qa-npm-token' }
+    Remove-Item $env:NPM_CONFIG_USERCONFIG -ErrorAction SilentlyContinue
+    if ($head['registry'] -eq 'no-token') { $fakeArgs += 'no-token' } else {
+        $env:QA_NPM_TOKEN = 'qa-npm-token'
+        Set-Content -Path $env:NPM_CONFIG_USERCONFIG -Value '//npm.pkg.github.com/:_authToken=${QA_NPM_TOKEN}' -Encoding ascii
+    }
     $fakeRegistry = Start-Process -FilePath python -ArgumentList $fakeArgs -PassThru -WindowStyle Hidden
     Start-Sleep -Milliseconds 800
     $env:CODE_CANVAS_REGISTRY = "http://127.0.0.1:$port"

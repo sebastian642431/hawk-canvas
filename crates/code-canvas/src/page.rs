@@ -79,6 +79,12 @@ impl Ready {
     }
 }
 
+pub struct Shown {
+    pub index: usize,
+    pub chunks: Option<std::ops::Range<u32>>,
+    pub same: Option<(u64, usize, usize)>,
+}
+
 pub enum PageState {
     Waiting,
     Loading { progress: Arc<ScanProgress>, rx: Receiver<Loaded>, started: Instant },
@@ -1116,15 +1122,59 @@ impl Page {
     }
 
     pub fn show_edit(&mut self, rel_path: &str, why: &str, gpu: &Gpu, filters: &RelFilters) {
+        self.show_change(rel_path, why, gpu, filters, false);
+    }
+
+    pub fn show_typed(&mut self, rel_path: &str, gpu: &Gpu, filters: &RelFilters) -> Option<Shown> {
+        self.show_change(rel_path, "typed", gpu, filters, true)
+    }
+
+    fn show_change(
+        &mut self,
+        rel_path: &str,
+        why: &str,
+        gpu: &Gpu,
+        filters: &RelFilters,
+        lines: bool,
+    ) -> Option<Shown> {
         let started = Instant::now();
         if self.diffs.remove(rel_path).is_some() {
             self.diff_stale = true;
         }
-        let Some(source) = self.editors.get(rel_path).map(|e| e.display_source()) else { return };
-        let PageState::Ready(r) = &mut self.state else { return };
-        let Some(index) = r.repo.file_index(rel_path) else { return };
-        r.repo.replace_source(index, &source, &ScanOptions::default());
-        r.tokens.forget_file(index);
+        let editor = self.editors.get_mut(rel_path)?;
+        let touched = editor.take_touched();
+        let PageState::Ready(r) = &mut self.state else { return None };
+        let index = r.repo.file_index(rel_path)?;
+        let was = r.repo.files[index].serial();
+        let opts = ScanOptions::default();
+        let spliced = touched.filter(|_| lines && editor.shown == was).and_then(|t| {
+            let old_total = (editor.line_count() + t.old_count).checked_sub(t.new_count)?;
+            let popped = old_total.checked_sub(r.repo.files[index].line_count()).filter(|&p| p <= 1)?;
+            let at_end = old_total == t.first + t.old_count;
+            if at_end && (popped == 1 || editor.line(editor.line_count() - 1).is_empty()) {
+                return None;
+            }
+            r.repo.splice_lines(index, t.first, t.old_count, &editor.lines(t.first..t.first + t.new_count), &opts)
+        });
+        let shown = match spliced {
+            Some(splice) => {
+                r.tokens.carry(index, &r.repo.files[index], was, &splice);
+                let from = (splice.first / canvas_core::CHUNK_LINES) as u32;
+                let to = match splice.old_count == splice.new_count {
+                    true => (splice.first + splice.new_count).max(splice.first + 1).div_ceil(canvas_core::CHUNK_LINES)
+                        as u32,
+                    false => u32::MAX,
+                };
+                let same = (was, splice.first, r.repo.files[index].line_count() - splice.first - splice.new_count);
+                Shown { index, chunks: Some(from..to), same: Some(same) }
+            }
+            None => {
+                r.repo.replace_source(index, &editor.display_source(), &opts);
+                r.tokens.forget_file(index);
+                Shown { index, chunks: None, same: None }
+            }
+        };
+        editor.shown = r.repo.files[index].serial();
         if !self.selections.is_empty() {
             self.selections.clear();
             self.want_exact.clear();
@@ -1133,6 +1183,7 @@ impl Page {
         self.search = None;
         self.grep.touched(rel_path);
         self.card_changed(index, rel_path, why, started, gpu, filters, "");
+        Some(shown)
     }
 
     pub fn edited_wrap(&self) -> Option<Arc<canvas_core::Wrap>> {
@@ -1641,14 +1692,13 @@ impl Page {
         std::thread::Builder::new()
             .name(format!("scan {}", self.title))
             .spawn(move || {
+                let (loaded, pending) = scan::in_open_pool(move || {
                 let t = Instant::now();
                 let cache = scan_cache(&root).filter(|_| !only);
                 let options = ScanOptions { cache, reuse, only, extra, ..scan_options() };
                 let mut repo = scan::scan(&root, &options, Some(p));
-                let (deps, per_file) = canvas_core::deps::analyze_keeping(&repo);
-                if let Err(why) = canvas_core::store::keep(&mut repo, &per_file, &options) {
-                    log::warn!("what the scan found was not kept: {why}");
-                }
+                let (deps, per_file) = canvas_core::deps::analyze_keeping(&mut repo);
+                let pending = canvas_core::store::prepare(&mut repo, &options).map(|pending| (pending, per_file));
                 let freed = repo.trim_text(text_budget());
                 if freed > 0 {
                     log::info!("'{}': {} MB of text let go, read again when it is looked at", repo.name, freed >> 20);
@@ -1679,7 +1729,14 @@ impl Page {
                     repo.timings.index_ms,
                     total_ms
                 );
-                let _ = tx.send(Loaded { repo, deps, layout, order: filter.order, scene, total_ms });
+                (Loaded { repo, deps, layout, order: filter.order, scene, total_ms }, pending)
+                });
+                let _ = tx.send(loaded);
+                if let Some((pending, per_file)) = pending {
+                    if let Err(why) = scan::in_open_pool(|| pending.write(&per_file)) {
+                        log::warn!("what the scan found was not kept: {why}");
+                    }
+                }
             })
             .expect("spawn scan thread");
         self.state = PageState::Loading { progress, rx, started: Instant::now() };
@@ -1895,6 +1952,20 @@ impl Page {
     }
 
     pub fn relayout(&mut self, renderer: &Renderer, device: &wgpu::Device, filters: &RelFilters) {
+        self.laid_again(renderer, device, None, filters);
+    }
+
+    pub fn refilter(&mut self, gpu: &Gpu, filters: &RelFilters) {
+        self.laid_again(gpu.renderer, gpu.device, Some(gpu.queue), filters);
+    }
+
+    fn laid_again(
+        &mut self,
+        renderer: &Renderer,
+        device: &wgpu::Device,
+        queue: Option<&wgpu::Queue>,
+        filters: &RelFilters,
+    ) {
         let filter = self.layout_filter(filters);
         let narrowed_to = filter.only_files.as_ref().map(|set| set.len());
         if self.commit_shown().is_none() && self.only_changed {
@@ -1912,15 +1983,25 @@ impl Page {
         let PageState::Ready(r) = &mut self.state else { return };
         let t = Instant::now();
         let keep = selected.and_then(|n| r.layout.nodes.get(n)).map(|n| n.rel_path.clone());
-        r.layout = Layout::build_filtered(&r.repo, &filter);
-        let scene = SceneData::build(&r.repo, &r.layout);
-        r.gpu = renderer.create_scene(device, &r.repo.name, scene);
+        let alone = queue.and_then(|queue| Some((queue, r.layout.refilter(&r.repo, &filter, None)?)));
+        let how = match alone {
+            Some((queue, from)) => {
+                r.gpu.moved(device, queue, &renderer.origins_layout, &r.repo, &r.layout, &from);
+                "alone"
+            }
+            None => {
+                r.layout = Layout::build_filtered(&r.repo, &filter);
+                let scene = SceneData::build(&r.repo, &r.layout);
+                r.gpu = renderer.create_scene(device, &r.repo.name, scene);
+                "everything"
+            }
+        };
         r.tree_dirty = true;
         self.selected = keep.and_then(|p| r.layout.node_for_path(&r.repo, &p));
         self.hover = None;
         self.hover_cell = None;
         self.curves_dirty = true;
-        log::debug!("relayout: {} nodes in {:.1} ms", r.layout.nodes.len(), t.elapsed().as_secs_f32() * 1000.0);
+        log::debug!("relayout ({how}): {} nodes in {:.1} ms", r.layout.nodes.len(), t.elapsed().as_secs_f32() * 1000.0);
     }
 
     pub fn set_arranged(&mut self, on: bool, renderer: &Renderer, device: &wgpu::Device, filters: &RelFilters) {
@@ -1973,6 +2054,16 @@ impl Page {
         let PageState::Ready(r) = &mut self.state else { return };
         let t = Instant::now();
         let Some(changed) = r.layout.resize_file(&r.repo, &filter, index) else {
+            let keep = self.selected.and_then(|n| r.layout.nodes.get(n)).map(|n| n.rel_path.clone());
+            if let Some(from) = r.layout.refilter(&r.repo, &filter, Some(index)) {
+                r.gpu.moved(gpu.device, gpu.queue, &gpu.renderer.origins_layout, &r.repo, &r.layout, &from);
+                r.tree_dirty = true;
+                self.selected = keep.and_then(|p| r.layout.node_for_path(&r.repo, &p));
+                (self.hover, self.hover_cell) = (None, None);
+                self.curves_dirty = true;
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                return log::info!("updated '{rel_path}' ({why}) with its folders laid out again in {ms:.1} ms");
+            }
             self.relayout(gpu.renderer, gpu.device, filters);
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             return log::info!("updated '{rel_path}' ({why}) with everything laid out again in {ms:.1} ms");
@@ -1997,6 +2088,14 @@ impl Page {
         let selected = self.selected_names();
         let PageState::Ready(r) = &mut self.state else { return false };
         let Some(index) = r.repo.file_index(rel_path) else { return false };
+        let defs_before: Vec<(usize, usize)> = self
+            .selections
+            .iter()
+            .map(|s| {
+                let defs = r.repo.symbols.defs(r.repo.sym_name(s.sym));
+                (defs.len(), defs.iter().filter(|d| d.file == index as u32).count())
+            })
+            .collect();
         r.repo.reload_file(index, &ScanOptions::default());
         let read = started.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
@@ -2015,7 +2114,7 @@ impl Page {
         let imports = format!(", read and indexed {read:.2} ms, imports {ms:.2} ms{edges}{reordered}");
         self.search = None;
         self.grep.touched(rel_path);
-        self.select_again(selected);
+        self.select_after_save(selected, index as u32, defs_before);
         self.card_changed(index, rel_path, why, started, gpu, filters, &imports);
         true
     }
@@ -2110,7 +2209,13 @@ impl Page {
             return false;
         }
         let Some(r) = self.ready() else { return false };
-        let mut rel = r.repo.relations(sym, clicked);
+        let rel = r.repo.relations(sym, clicked);
+        self.keep_selection(sym, rel);
+        true
+    }
+
+    fn keep_selection(&mut self, sym: SymRef, mut rel: Relations) {
+        let Some(r) = self.ready() else { return };
         let of_file = |at: &Site| self.line_of(&r.repo.files[at.file as usize].rel_path, at.line).is_some();
         rel.items
             .retain(|item| matches!(item.kind, RelKind::Definition | RelKind::Implementation) || of_file(&item.from));
@@ -2123,7 +2228,6 @@ impl Page {
         );
         self.selections.push(Selection { sym, rel, outside: 0 });
         self.want_exact.push(sym);
-        true
     }
 
     pub fn use_site(&self, sym: SymRef) -> Option<(PathBuf, u32, u32)> {
@@ -2143,19 +2247,46 @@ impl Page {
         self.selections.iter().map(named).collect()
     }
 
+    fn named_again(&self, rel: &str, name: &str, line: u32) -> Option<SymRef> {
+        let r = self.ready()?;
+        let file = r.repo.file_index(rel)? as u32;
+        let defs = r.repo.symbols.defs(name);
+        let here = defs.iter().copied().filter(|sym| sym.file == file);
+        here.min_by_key(|sym| r.repo.sym_site(*sym).line.abs_diff(line))
+    }
+
     fn select_again(&mut self, names: Vec<(String, String, u32)>) {
         self.selections.clear();
         self.want_exact.clear();
-        self.want_exact.clear();
         for (rel, name, line) in names {
-            let found = self.ready().and_then(|r| {
-                let file = r.repo.file_index(&rel)? as u32;
-                let defs = r.repo.symbols.defs(&name);
-                let here = defs.iter().copied().filter(|sym| sym.file == file);
-                here.min_by_key(|sym| r.repo.sym_site(*sym).line.abs_diff(line))
-            });
-            if let Some(sym) = found {
+            if let Some(sym) = self.named_again(&rel, &name, line) {
                 self.toggle_symbol(sym, None);
+            }
+        }
+        self.curves_dirty = true;
+    }
+
+    fn select_after_save(&mut self, names: Vec<(String, String, u32)>, file: u32, before: Vec<(usize, usize)>) {
+        let old = std::mem::take(&mut self.selections);
+        self.want_exact.clear();
+        for (((rel, name, line), prev), (total, here)) in names.into_iter().zip(old).zip(before) {
+            let Some(sym) = self.named_again(&rel, &name, line) else { continue };
+            let again = self.ready().and_then(|r| {
+                let defs = r.repo.symbols.defs(&name);
+                let now_here = defs.iter().filter(|d| d.file == file).count();
+                let quiet = (here == 0 && now_here == 0) || (total == 1 && defs.len() == 1);
+                let usable = quiet && !prev.rel.truncated && !prev.rel.exact.contains(&true);
+                let fresh = !self.selections.iter().any(|s| s.sym == sym);
+                (usable && fresh).then(|| r.repo.relations_again(sym, None, &prev.rel, file))
+            });
+            match again {
+                Some(rel) => {
+                    self.curves_dirty = true;
+                    self.keep_selection(sym, rel);
+                }
+                None => {
+                    self.toggle_symbol(sym, None);
+                }
             }
         }
         self.curves_dirty = true;

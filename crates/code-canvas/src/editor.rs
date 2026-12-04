@@ -86,6 +86,15 @@ pub struct Editor {
     on_disk: String,
     pub dirty: bool,
     pub rev: u64,
+    pub shown: u64,
+    touched: Option<(usize, usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Touched {
+    pub first: usize,
+    pub old_count: usize,
+    pub new_count: usize,
 }
 
 fn next_rev() -> u64 {
@@ -129,6 +138,8 @@ impl Editor {
             saved_at: Some(0),
             dirty: false,
             rev: next_rev(),
+            shown: 0,
+            touched: None,
         }
     }
 
@@ -370,6 +381,11 @@ impl Editor {
         let ends: Vec<bool> = (0..new.len()).map(end_of).collect();
         let removed_ends = old.clone();
         let inserted_ends = ends.clone();
+        let (first, tail) = (start.line, self.lines.len() - end.line - 1);
+        self.touched = Some(match self.touched {
+            Some((was_first, was_tail, total)) => (was_first.min(first), was_tail.min(tail), total),
+            None => (first, tail, self.lines.len()),
+        });
         self.ends.splice(start.line..=end.line, ends);
         self.lines.splice(start.line..=end.line, new);
         (end_pos, removed_ends, inserted_ends)
@@ -579,6 +595,19 @@ impl Editor {
         self.whole_words = false;
         self.touch();
         true
+    }
+
+    pub fn take_touched(&mut self) -> Option<Touched> {
+        let (first, tail, total) = self.touched.take()?;
+        Some(Touched { first, old_count: total - first - tail, new_count: self.lines.len() - first - tail })
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn lines(&self, range: std::ops::Range<usize>) -> Vec<&str> {
+        self.lines[range].iter().map(String::as_str).collect()
     }
 
     pub fn line(&self, i: usize) -> &str {

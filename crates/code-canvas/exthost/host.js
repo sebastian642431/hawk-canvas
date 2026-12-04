@@ -10,6 +10,11 @@ const { AsyncLocalStorage } = require('async_hooks');
 const WIN = process.platform === 'win32';
 const VSCODE_VERSION = '1.105.0';
 
+if (process.env.CC_HOST_TEST) {
+  module.exports = { withTimeout: (...a) => withTimeout(...a), spliceText: (...a) => spliceText(...a) };
+  return;
+}
+
 const rawWrite = process.stdout.write.bind(process.stdout);
 let appGoneAt = 0;
 function appGone() {
@@ -920,6 +925,37 @@ function parseJsonc(text) {
   }
   return JSON.parse(out.replace(/,(\s*[}\]])/g, '$1'));
 }
+function readSettingsStrict(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8').replace(/^﻿/, '');
+  } catch (e) {
+    if (e.code === 'ENOENT') return {};
+    throw e;
+  }
+  if (!text.trim()) return {};
+  let v;
+  try {
+    v = parseJsonc(text);
+  } catch (e) {
+    throw new Error(`the settings file cannot be read (${e.message}) so it was left as it is`);
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('the settings file is not an object so it was left as it is');
+  return v;
+}
+function writeFileAtomic(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temp, text);
+    fs.renameSync(temp, file);
+  } catch (e) {
+    try {
+      fs.unlinkSync(temp);
+    } catch (_) {}
+    throw e;
+  }
+}
 function readSettings(file) {
   try {
     const v = parseJsonc(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''));
@@ -1058,14 +1094,16 @@ function getConfiguration(section, scopeArg) {
       const toFolder = target === 2 || target === 3 || target === false;
       const folder = uri ? workspace.getWorkspaceFolder(uri) : workspace.workspaceFolders[0];
       const file = toFolder && folder ? path.join(folder.uri.fsPath, '.vscode', 'settings.json') : config.userFile;
-      const flat = toFolder && folder ? readSettings(file) : config.user;
-      if (value === undefined) delete flat[full];
-      else flat[full] = value;
-      if (toFolder && folder) config.folders.set(folder.uri.fsPath, folderSettings(flat));
       try {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(flat, null, 2) + '\n');
+        if (!file) throw new Error('there is no settings file');
+        const flat = readSettingsStrict(file);
+        if (value === undefined) delete flat[full];
+        else flat[full] = value;
+        writeFileAtomic(file, JSON.stringify(flat, null, 2) + '\n');
+        if (toFolder && folder) config.folders.set(folder.uri.fsPath, folderSettings(flat));
+        else config.user = flat;
       } catch (e) {
+        log('warn', 'host', `settings not written: ${file}: ${e.message}`);
         return Promise.reject(e);
       }
       config.changed.fire({ affectsConfiguration: (s) => full === s || full.startsWith(s + '.') || s.startsWith(full + '.') });
@@ -1391,6 +1429,16 @@ function closeDocument(file) {
   events.closeDoc.fire(doc);
   events.tabs.fire({ opened: [], closed: [doc._tab], changed: [] });
   events.visibleEditors.fire([...documents.values()].map((d) => d._editor));
+}
+
+function spliceText(text, length, changes) {
+  if (text.length !== length) return null;
+  let out = text;
+  for (const c of [...changes].sort((a, b) => b.start - a.start)) {
+    if (!(c.start >= 0 && c.start <= c.end && c.end <= out.length)) return null;
+    out = out.slice(0, c.start) + c.text + out.slice(c.end);
+  }
+  return out;
 }
 
 function contentChange(doc, text) {
@@ -1778,15 +1826,38 @@ function createFileSystemWatcher() {
   return { ignoreCreateEvents: false, ignoreChangeEvents: false, ignoreDeleteEvents: false, onDidCreate: neverEvent, onDidChange: neverEvent, onDidDelete: neverEvent, dispose() {} };
 }
 
-function applyWorkspaceEdit(edit) {
-  if (!(edit instanceof WorkspaceEdit)) return Promise.resolve(false);
+const pendingFileOps = new Map();
+let fileOpsSeq = 0;
+function runFileOps(ops) {
+  const id = ++fileOpsSeq;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingFileOps.delete(id);
+      resolve(false);
+    }, 15000);
+    pendingFileOps.set(id, (ok) => {
+      clearTimeout(timer);
+      resolve(ok);
+    });
+    send({ type: 'fileOps', id, ops, extension: currentId() || '' });
+  });
+}
+function fileOpOf(f) {
+  const o = f.options || {};
+  const common = { overwrite: !!o.overwrite, ignoreIfExists: !!o.ignoreIfExists, ignoreIfNotExists: !!o.ignoreIfNotExists, recursive: !!o.recursive };
+  if (f.kind === 'rename') return { kind: 'rename', from: appPath(f.from), to: appPath(f.to), ...common };
+  return { kind: f.kind, path: appPath(f.uri), ...common };
+}
+async function applyWorkspaceEdit(edit) {
+  if (!(edit instanceof WorkspaceEdit)) return false;
+  if (edit._files.length && !(await runFileOps(edit._files.map(fileOpOf)))) return false;
   for (const [uri, edits] of edit.entries()) {
     const doc = documents.get(uriKey(uri)) || loadDocument(uri);
     if (!doc) return Promise.resolve(false);
     const text = applyEdits(doc, edits);
     if (text !== doc.getText()) send({ type: 'write', path: appPath(uri), text, extension: currentId() || '' });
   }
-  return Promise.resolve(true);
+  return true;
 }
 
 const workspace = permissive('workspace', {
@@ -2210,9 +2281,20 @@ function report(ext, status, error) {
   send({ type: 'extension', id: ext.id, status, error: error ? String(error.stack || error.message || error) : '', ms: ext.ms || 0 });
 }
 
+const ACTIVATION_MS = 10000;
+function withTimeout(promise, ms, onTimeout) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      resolve();
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 function activate(ext) {
   if (ext.activation) return ext.activation;
-  ext.activation = scope.run(ext.id, async () => {
+  const running = scope.run(ext.id, async () => {
     const started = Date.now();
     report(ext, 'activating');
     try {
@@ -2248,14 +2330,22 @@ function activate(ext) {
       ext.context = context;
       const entry = ext.module.activate || (ext.module.default && ext.module.default.activate);
       ext.exports = typeof entry === 'function' ? await entry(context) : undefined;
+      if (ext.timedOut) return;
       ext.isActive = true;
       ext.ms = Date.now() - started;
       report(ext, 'active');
     } catch (e) {
+      if (ext.timedOut) return;
       ext.ms = Date.now() - started;
       log('error', ext.id, 'activation failed: ' + inspect(e));
       report(ext, 'failed', e);
     }
+  });
+  ext.activation = withTimeout(running, ACTIVATION_MS, () => {
+    ext.timedOut = true;
+    ext.ms = ACTIVATION_MS;
+    log('error', ext.id, `activation did not finish in ${ACTIVATION_MS / 1000} s`);
+    report(ext, 'failed', new Error(`activation did not finish in ${ACTIVATION_MS / 1000} s`));
   });
   return ext.activation;
 }
@@ -2804,8 +2894,27 @@ async function handle(msg) {
       reloadDocument(msg.path);
       break;
     case 'edit':
-      editDocument(msg.path, msg.text);
+      if (Array.isArray(msg.changes)) {
+        const doc = documents.get(fileKey(msg.path));
+        const current = doc ? doc.getText() : null;
+        const next = current === null ? null : spliceText(current, msg.length, msg.changes);
+        if (next === null) {
+          send({ type: 'resync', path: msg.path });
+          break;
+        }
+        editDocument(msg.path, next);
+      } else {
+        editDocument(msg.path, msg.text);
+      }
       break;
+    case 'fileOpsReply': {
+      const done = pendingFileOps.get(msg.id);
+      if (done) {
+        pendingFileOps.delete(msg.id);
+        done(!!msg.ok);
+      }
+      break;
+    }
     case 'messageReply': {
       const pending = pendingMessages.get(msg.id);
       if (pending) {

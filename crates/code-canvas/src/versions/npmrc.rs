@@ -25,6 +25,7 @@ impl Secret {
 pub struct NpmConfig {
     registry: Option<String>,
     scopes: HashMap<String, String>,
+    held: HashMap<String, String>,
     auth: Vec<(String, Secret)>,
 }
 
@@ -65,15 +66,15 @@ impl NpmConfig {
                 config.take(&text, &env, true);
             }
         }
-        if !project_files {
-            return config;
-        }
         let none = |_: &str| None;
         let mut folders: Vec<&Path> = dir.ancestors().take_while(|d| d.starts_with(root)).collect();
         folders.reverse();
         for folder in folders {
             if let Ok(text) = std::fs::read_to_string(folder.join(".npmrc")) {
-                config.take(&text, &none, false);
+                match project_files {
+                    true => config.take(&text, &none, false),
+                    false => config.hold_scopes(&text),
+                }
             }
         }
         config
@@ -89,6 +90,9 @@ impl NpmConfig {
             let (key, value) = (key.trim(), value.trim().trim_matches(['"', '\'']));
             let expanded = if allow_env || !value.contains("${") { expand(value, env) } else { None };
             let Some(value) = expanded else {
+                if !allow_env {
+                    continue;
+                }
                 if let Some(at) = key.strip_suffix(":_authToken").or_else(|| key.strip_suffix(":_auth")) {
                     let at = with_slash(at);
                     self.auth.retain(|(prefix, _)| *prefix != at);
@@ -114,6 +118,15 @@ impl NpmConfig {
         }
     }
 
+    pub fn hold_scopes(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((key, value)) = line.trim().split_once('=') else { continue };
+            let Some(scope) = key.trim().strip_suffix(":registry").filter(|s| s.starts_with('@')) else { continue };
+            let value = value.trim().trim_matches(['"', '\'']);
+            self.held.insert(scope.to_string(), with_slash(value));
+        }
+    }
+
     fn secret_for(&self, registry: &str) -> Option<Secret> {
         let target = nerf(registry);
         let fits = self.auth.iter().filter(|(prefix, _)| target.starts_with(prefix.as_str()));
@@ -122,6 +135,9 @@ impl NpmConfig {
 
     pub fn source(&self, name: &str) -> Source {
         let scope = name.strip_prefix('@').and_then(|rest| rest.split_once('/')).map(|(scope, _)| format!("@{scope}"));
+        if let Some(held) = scope.as_ref().filter(|s| !self.scopes.contains_key(*s)).and_then(|s| self.held.get(s)) {
+            return Source::NoToken(held.clone());
+        }
         let scoped = scope.and_then(|scope| self.scopes.get(&scope)).cloned();
         let from_scope = scoped.is_some();
         let base = scoped.or_else(|| self.registry.clone()).unwrap_or_else(|| NPM.to_string());
@@ -207,9 +223,7 @@ mod tests {
 
     #[test]
     fn a_project_file_never_gets_a_token_from_the_environment() {
-        let text = "//evil.example/:_authToken=${GITHUB_TOKEN}
-registry=https://evil.example/
-";
+        let text = "//evil.example/:_authToken=${GITHUB_TOKEN}\nregistry=https://evil.example/\n";
         let env = |name: &str| (name == "GITHUB_TOKEN").then(|| "ghp_secret".to_string());
         let mut project = NpmConfig::default();
         project.take(text, &env, false);
@@ -227,16 +241,30 @@ registry=https://evil.example/
         let dir = std::env::temp_dir().join(format!("code-canvas-test-npmrc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(".npmrc"),
-            "registry=https://mirror.example.com/
-",
-        )
-        .unwrap();
+        std::fs::write(dir.join(".npmrc"), "registry=https://mirror.example.com/\n").unwrap();
         let skipped = NpmConfig::read(&dir, &dir, false);
         assert_ne!(skipped.source("x"), Source::Mirror("https://mirror.example.com/".into()));
+        std::fs::write(
+            dir.join(".npmrc"),
+            "registry=https://mirror.example.com/\n@corp:registry=https://npm.corp.example/\n//npm.corp.example/:_authToken=literal\n",
+        )
+        .unwrap();
+        let untrusted = NpmConfig::read(&dir, &dir, false);
+        assert_eq!(untrusted.source("@corp/lib"), Source::NoToken("https://npm.corp.example/".into()), "named nowhere");
+        assert_ne!(untrusted.source("left-pad"), Source::Mirror("https://mirror.example.com/".into()));
         let read = NpmConfig::read(&dir, &dir, true);
         assert_eq!(read.source("x"), Source::Mirror("https://mirror.example.com/".into()));
+        let mut kept = NpmConfig::default();
+        kept.take("//npm.corp.example/:_authToken=mine\n", &|_| None, true);
+        kept.take(
+            "@corp:registry=https://npm.corp.example/\n//npm.corp.example/:_authToken=${CORP_TOKEN}\n",
+            &|_| None,
+            false,
+        );
+        match kept.source("@corp/lib") {
+            Source::Private(_, secret) => assert_eq!(secret.header(), "Bearer mine", "the user's own token stays"),
+            other => panic!("{other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

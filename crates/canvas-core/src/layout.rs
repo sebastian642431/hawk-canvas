@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::geom::Rect;
 use crate::order::Order;
@@ -22,9 +22,11 @@ pub const ONE_COLUMN: u32 = u32::MAX;
 pub const FOLD_GAP: f32 = 24.0;
 pub const GUTTER_COLS: u32 = 6;
 pub const NONE: u32 = u32::MAX;
+pub const BAND_MIN: usize = 256;
 
 static LINE_NUMBERS: AtomicBool = AtomicBool::new(true);
 static WRAP: AtomicBool = AtomicBool::new(false);
+static WRAPS: Mutex<Option<HashMap<u64, Weak<Wrap>>>> = Mutex::new(None);
 
 pub fn set_line_numbers(on: bool) {
     LINE_NUMBERS.store(on, Ordering::Relaxed);
@@ -53,7 +55,20 @@ fn wrap_if(f: &SourceFile, on: bool) -> Option<Arc<Wrap>> {
     if !on || !is_text(f) || f.fold != 0 || f.max_cols <= MAX_COLS {
         return None;
     }
-    f.peek(|text, starts| Wrap::of(text, starts, MAX_COLS)).map(Arc::new)
+    let serial = f.serial();
+    let cached = WRAPS.lock().ok().and_then(|wraps| wraps.as_ref()?.get(&serial)?.upgrade());
+    if cached.is_some() {
+        return cached;
+    }
+    let wrap = Arc::new(f.peek(|text, starts| Wrap::of(text, starts, MAX_COLS))?);
+    if let Ok(mut wraps) = WRAPS.lock() {
+        let wraps = wraps.get_or_insert_with(HashMap::new);
+        if wraps.len() >= 64 && wraps.len().is_power_of_two() {
+            wraps.retain(|_, w| w.strong_count() > 0);
+        }
+        wraps.insert(serial, Arc::downgrade(&wrap));
+    }
+    Some(wrap)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -257,6 +272,38 @@ pub struct Layout {
     pub file_anchor: Vec<u32>,
     pub dir_node: HashMap<String, u32>,
     pub order: Option<Arc<Order>>,
+    laid: LayoutFilter,
+    bands: HashMap<u32, Band>,
+    inner_lines: HashMap<u32, u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Band {
+    kids: Vec<u32>,
+    top: Vec<f32>,
+    bottom: Vec<f32>,
+    reach: Vec<f32>,
+}
+
+impl Band {
+    fn near(&self, parent: &Node, view: &Rect) -> Vec<usize> {
+        let (lo, hi) = (view.y - parent.rect.y - 1.0, view.bottom() - parent.rect.y + 1.0);
+        let end = self.top.partition_point(|&t| t <= hi);
+        let start = self.reach[..end].partition_point(|&r| r < lo);
+        let mut out: Vec<usize> =
+            (start..end).filter(|&k| self.bottom[k] >= lo).map(|k| self.kids[k] as usize).collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+fn reach_rect(n: &Node) -> Rect {
+    let mut r = n.rect;
+    if !n.is_dir() {
+        r.y -= FILE_LABEL_H;
+        r.h += FILE_LABEL_H;
+    }
+    r
 }
 
 struct Laid {
@@ -278,6 +325,7 @@ struct Laid {
 
 #[derive(Clone, Copy, Debug)]
 enum Shift {
+    Same,
     Insert(usize),
     Remove(usize),
 }
@@ -285,6 +333,7 @@ enum Shift {
 impl Shift {
     fn new_of(self, old: usize) -> Option<usize> {
         match self {
+            Shift::Same => Some(old),
             Shift::Insert(k) => Some(old + (old >= k) as usize),
             Shift::Remove(k) if old == k => None,
             Shift::Remove(k) => Some(old - (old > k) as usize),
@@ -293,6 +342,7 @@ impl Shift {
 
     fn old_of(self, new: usize) -> Option<usize> {
         match self {
+            Shift::Same => Some(new),
             Shift::Insert(k) if new == k => None,
             Shift::Insert(k) => Some(new - (new > k) as usize),
             Shift::Remove(k) => Some(new + (new >= k) as usize),
@@ -303,7 +353,9 @@ impl Shift {
 struct Relay<'a> {
     old: &'a Layout,
     on_path: HashSet<String>,
+    fresh: HashSet<String>,
     shift: Shift,
+    dirty: Option<usize>,
 }
 
 fn ancestors_of(rel_path: &str) -> HashSet<String> {
@@ -360,8 +412,13 @@ fn kept_laid(old: &Layout, n: u32, kind: NodeKind, name: String) -> Laid {
 
 fn collapsed_size(repo: &Repo, inner_files: &[u32]) -> (f32, f32, u64) {
     let lines: u64 = inner_files.iter().map(|&f| repo.files[f as usize].line_count() as u64).sum();
+    let (w, h) = collapsed_side(lines);
+    (w, h, lines)
+}
+
+fn collapsed_side(lines: u64) -> (f32, f32) {
     let side = ((lines as f32).sqrt() * 6.0).clamp(140.0, 1600.0);
-    (side * 1.5, side, lines)
+    (side * 1.5, side)
 }
 
 fn card_size(repo: &Repo, idx: usize, wrap: Option<&Wrap>) -> (f32, f32, f32) {
@@ -401,6 +458,7 @@ fn lay_dir(dir: &Dir, repo: &Repo, filter: &LayoutFilter, is_root: bool, relay: 
         let above = dir.rel_path.len() - dir.name.len();
         return Some(kept_laid(relay.old, n, NodeKind::Dir, deepest[above..].to_string()));
     }
+    let relay = relay.filter(|relay| !relay.fresh.contains(&dir.rel_path));
     if !is_root && filter.hidden.contains(&dir.rel_path) {
         return None;
     }
@@ -454,7 +512,7 @@ fn lay_dir(dir: &Dir, repo: &Repo, filter: &LayoutFilter, is_root: bool, relay: 
     }
 
     for &fi in &own_files {
-        let kept = relay.and_then(|relay| {
+        let kept = relay.filter(|relay| relay.dirty != Some(fi)).and_then(|relay| {
             let old = relay.shift.old_of(fi)?;
             let n = *relay.old.file_node.get(old)?;
             (n != NONE).then(|| kept_laid(relay.old, n, NodeKind::File(fi), repo.files[fi].name.clone()))
@@ -546,33 +604,32 @@ impl Skyline {
 
     fn raise(&mut self, x: f32, w: f32, top: f32) {
         let end = x + w;
-        let mut out = Vec::with_capacity(self.segs.len() + 2);
-        for &(sx, sy, sw) in &self.segs {
-            let se = sx + sw;
-            if se <= x || sx >= end {
-                out.push((sx, sy, sw));
-                continue;
-            }
-            if sx < x {
-                out.push((sx, sy, x - sx));
-            }
-            if se > end {
-                out.push((end, sy, se - end));
+        let segs = &mut self.segs;
+        let first = segs.partition_point(|&(sx, _, sw)| sx + sw <= x);
+        let last = first + segs[first..].partition_point(|&(sx, _, _)| sx < end);
+        let (mut left, mut right) = (None, None);
+        if let Some(&(sx, sy, _)) = segs.get(first).filter(|&&(sx, _, _)| sx < x && first < last) {
+            left = Some((sx, sy, x - sx));
+        }
+        if let Some(&(sx, sy, sw)) = last.checked_sub(1).and_then(|l| segs.get(l)).filter(|_| first < last) {
+            if sx + sw > end {
+                right = Some((end, sy, sx + sw - end));
             }
         }
-        out.push((x, top, w));
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut merged: Vec<(f32, f32, f32)> = Vec::with_capacity(out.len());
-        for s in out {
-            if let Some(last) = merged.last_mut() {
-                if (last.1 - s.1).abs() < 0.01 && (last.0 + last.2 - s.0).abs() < 0.01 {
-                    last.2 += s.2;
-                    continue;
-                }
-            }
-            merged.push(s);
+        let mut at = first;
+        segs.splice(first..last, left.into_iter().chain([(x, top, w)]).chain(right));
+        at += left.is_some() as usize;
+        let same =
+            |a: &(f32, f32, f32), b: &(f32, f32, f32)| (a.1 - b.1).abs() < 0.01 && (a.0 + a.2 - b.0).abs() < 0.01;
+        if at > 0 && same(&segs[at - 1], &segs[at]) {
+            segs[at - 1].2 += segs[at].2;
+            segs.remove(at);
+            at -= 1;
         }
-        self.segs = merged;
+        if at + 1 < segs.len() && same(&segs[at], &segs[at + 1]) {
+            segs[at].2 += segs[at + 1].2;
+            segs.remove(at + 1);
+        }
     }
 }
 
@@ -705,10 +762,13 @@ impl Layout {
             file_anchor: vec![NONE; repo.files.len()],
             dir_node: HashMap::new(),
             order: None,
+            laid: LayoutFilter::default(),
+            bands: HashMap::new(),
+            inner_lines: HashMap::new(),
         }
     }
 
-    fn finish(&mut self, repo: &Repo, fresh: impl Fn(usize) -> bool) {
+    fn finish(&mut self, repo: &Repo, filter: &LayoutFilter, fresh: impl Fn(usize) -> bool) {
         let Layout { nodes, file_node, .. } = self;
         for (file, &node) in file_node.iter().enumerate().filter(|(_, node)| **node != NONE) {
             if !fresh(node as usize) {
@@ -718,6 +778,50 @@ impl Layout {
             n.fold = rows_per_column(&repo.files[file]);
             n.gutter = gutter_of(&repo.files[file]);
         }
+        self.order = filter.order.clone();
+        self.laid = LayoutFilter { order: None, ..filter.clone() };
+        let Layout { nodes, file_anchor, .. } = &*self;
+        self.inner_lines = file_anchor
+            .iter()
+            .enumerate()
+            .filter(|&(_, &n)| n != NONE && nodes[n as usize].collapsed)
+            .map(|(file, _)| (file as u32, repo.files[file].line_count() as u32))
+            .collect();
+        self.index_bands();
+    }
+
+    fn index_bands(&mut self) {
+        let mut kids = vec![0u32; self.nodes.len()];
+        for n in &self.nodes {
+            if let Some(p) = n.parent {
+                kids[p as usize] += 1;
+            }
+        }
+        self.bands.clear();
+        for p in (0..self.nodes.len()).filter(|&p| kids[p] as usize > BAND_MIN) {
+            self.band(p);
+        }
+    }
+
+    fn band(&mut self, p: usize) {
+        let mut kids: Vec<u32> = self.children(p).map(|c| c as u32).collect();
+        if kids.len() <= BAND_MIN {
+            self.bands.remove(&(p as u32));
+            return;
+        }
+        let nodes = &self.nodes;
+        let top = |c: u32| nodes[c as usize].offset[1];
+        kids.sort_by(|&a, &b| top(a).total_cmp(&top(b)));
+        let top: Vec<f32> = kids.iter().map(|&c| top(c)).collect();
+        let bottom: Vec<f32> = kids.iter().map(|&c| nodes[c as usize].offset[1] + nodes[c as usize].slot[1]).collect();
+        let reach = bottom
+            .iter()
+            .scan(f32::MIN, |far, &b| {
+                *far = far.max(b);
+                Some(*far)
+            })
+            .collect();
+        self.bands.insert(p as u32, Band { kids, top, bottom, reach });
     }
 
     pub fn build_filtered(repo: &Repo, filter: &LayoutFilter) -> Layout {
@@ -725,33 +829,84 @@ impl Layout {
         let mut flat = Flat { out: Self::empty(repo, &laid), old: None, shift: None, from: Vec::new() };
         flat.flatten(laid, [0.0, 0.0], [0.0, 0.0], 0, None);
         let mut out = flat.out;
-        out.finish(repo, |_| true);
-        out.order = filter.order.clone();
+        out.finish(repo, filter, |_| true);
         out
     }
 
     pub fn insert_file(&mut self, repo: &Repo, filter: &LayoutFilter, file: usize) -> Option<Vec<u32>> {
         let rel_path = repo.files.get(file)?.rel_path.clone();
-        self.relay(repo, filter, &rel_path, Shift::Insert(file))
+        if filter.only_files.is_some() {
+            return None;
+        }
+        self.relay(repo, filter, ancestors_of(&rel_path), HashSet::new(), Shift::Insert(file), None)
     }
 
     pub fn remove_file(&mut self, repo: &Repo, filter: &LayoutFilter, file: usize, rel_path: &str) -> Option<Vec<u32>> {
-        self.relay(repo, filter, rel_path, Shift::Remove(file))
-    }
-
-    fn relay(&mut self, repo: &Repo, filter: &LayoutFilter, rel_path: &str, shift: Shift) -> Option<Vec<u32>> {
-        if filter.only_files.is_some() || self.nodes.is_empty() {
+        if filter.only_files.is_some() {
             return None;
         }
-        let on_path = ancestors_of(rel_path);
+        self.relay(repo, filter, ancestors_of(rel_path), HashSet::new(), Shift::Remove(file), None)
+    }
+
+    fn shows_as_laid(&self, filter: &LayoutFilter) -> bool {
+        let laid = &self.laid;
+        laid.collapsed == filter.collapsed && laid.hidden == filter.hidden && laid.only_files == filter.only_files
+    }
+
+    pub fn refilter(&mut self, repo: &Repo, filter: &LayoutFilter, dirty: Option<usize>) -> Option<Vec<u32>> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let was = &self.laid;
+        let (mut on_path, mut fresh) = (HashSet::new(), HashSet::new());
+        let mut whole = |path: &str, on_path: &mut HashSet<String>| {
+            on_path.extend(ancestors_of(path));
+            on_path.insert(path.to_string());
+            fresh.insert(path.to_string());
+        };
+        for path in was.collapsed.symmetric_difference(&filter.collapsed) {
+            whole(path, &mut on_path);
+        }
+        for path in was.hidden.symmetric_difference(&filter.hidden) {
+            match repo.file_index(path) {
+                Some(_) => on_path.extend(ancestors_of(path)),
+                None => whole(path, &mut on_path),
+            }
+        }
+        match (&was.only_files, &filter.only_files) {
+            (None, None) => {}
+            (Some(was), Some(now)) => {
+                for &file in was.symmetric_difference(now) {
+                    on_path.extend(ancestors_of(&repo.files.get(file as usize)?.rel_path));
+                }
+            }
+            _ => return None,
+        }
+        if let Some(file) = dirty {
+            on_path.extend(ancestors_of(&repo.files.get(file)?.rel_path));
+        }
+        self.relay(repo, filter, on_path, fresh, Shift::Same, dirty)
+    }
+
+    fn relay(
+        &mut self,
+        repo: &Repo,
+        filter: &LayoutFilter,
+        on_path: HashSet<String>,
+        fresh: HashSet<String>,
+        shift: Shift,
+        dirty: Option<usize>,
+    ) -> Option<Vec<u32>> {
+        if self.nodes.is_empty() {
+            return None;
+        }
         let reordered = self.reordered(filter)?;
         if reordered.iter().any(|&n| !on_path.contains(&self.nodes[n].rel_path)) {
             return None;
         }
-        let laid = {
-            let relay = Relay { old: self, on_path: ancestors_of(rel_path), shift };
-            lay_dir(&repo.tree, repo, filter, true, Some(&relay)).expect("the root is always laid out")
-        };
+        let relay = Relay { old: self, on_path, fresh, shift, dirty };
+        let laid = lay_dir(&repo.tree, repo, filter, true, Some(&relay)).expect("the root is always laid out");
+        let on_path = relay.on_path;
         let mut old = std::mem::take(self);
         let mut flat =
             Flat { out: Self::empty(repo, &laid), old: Some(&mut old), shift: Some(shift), from: Vec::new() };
@@ -761,20 +916,20 @@ impl Layout {
         for (new, &was) in from.iter().enumerate().filter(|(_, was)| **was != NONE) {
             new_of_old[was as usize] = new as u32;
         }
-        for (path, was) in old.dir_node.drain() {
-            let now = new_of_old[was as usize];
-            if now != NONE && !on_path.contains(&path) {
-                out.dir_node.entry(path).or_insert(now);
-            }
-        }
+        let mut dir_node = std::mem::take(&mut old.dir_node);
+        dir_node.retain(|path, was| {
+            *was = new_of_old[*was as usize];
+            *was != NONE && !on_path.contains(path)
+        });
+        dir_node.extend(std::mem::take(&mut out.dir_node));
+        out.dir_node = dir_node;
         for (was_file, &was) in old.file_anchor.iter().enumerate().filter(|(_, was)| **was != NONE) {
             let (Some(file), now) = (shift.new_of(was_file), new_of_old[was as usize]) else { continue };
             if now != NONE && out.file_anchor[file] == NONE {
                 out.file_anchor[file] = now;
             }
         }
-        out.finish(repo, |node| from[node] == NONE);
-        out.order = filter.order.clone();
+        out.finish(repo, filter, |node| from[node] == NONE);
         *self = out;
         Some(from)
     }
@@ -800,7 +955,7 @@ impl Layout {
     }
 
     pub fn resize_file(&mut self, repo: &Repo, filter: &LayoutFilter, file: usize) -> Option<Vec<Range<u32>>> {
-        if filter.only_files.is_some() {
+        if !self.shows_as_laid(filter) {
             return None;
         }
         let mut pending = self.reordered(filter)?;
@@ -835,12 +990,13 @@ impl Layout {
                 node.lines = f.line_count() as u64;
             }
             NodeKind::Dir => {
-                let dir = find_dir(&repo.tree, &self.nodes[n].rel_path)?;
-                let (mut inner, mut paths) = (Vec::new(), Vec::new());
-                collect_inner(dir, repo, filter, &mut inner, &mut paths);
-                let (w, h, lines) = collapsed_size(repo, &inner);
+                let now = repo.files.get(file)?.line_count() as u32;
+                let was = *self.inner_lines.get(&(file as u32))?;
+                self.inner_lines.insert(file as u32, now);
                 let node = &mut self.nodes[n];
-                (node.slot, node.lines, node.files) = ([w, h], lines, inner.len() as u32);
+                node.lines = node.lines + now as u64 - was as u64;
+                let (w, h) = collapsed_side(node.lines);
+                node.slot = [w, h];
             }
         }
         let now = self.nodes[n].lines;
@@ -856,6 +1012,9 @@ impl Layout {
         while let Some(p) = self.nodes[*chain.last().unwrap()].parent.map(|p| p as usize) {
             let before = self.nodes[p].slot;
             moved.push(self.repack(repo, filter, p)?);
+            if self.bands.contains_key(&(p as u32)) {
+                self.band(p);
+            }
             chain.push(p);
             pending.retain(|&r| r != p);
             if self.nodes[p].slot == before && pending.is_empty() {
@@ -1018,40 +1177,38 @@ impl Layout {
             return None;
         }
         let mut best = 0usize;
-        let mut i = 1usize;
-        let mut end = root.subtree_end as usize;
-        while i < end {
-            let n = &self.nodes[i];
-            let mut r = n.rect;
-            if !n.is_dir() {
-                r.y -= FILE_LABEL_H;
-                r.h += FILE_LABEL_H;
-            }
-            if r.contains(p) {
-                best = i;
-                end = n.subtree_end as usize;
-                i += 1;
-            } else {
-                i = n.subtree_end as usize;
+        loop {
+            let inside = |&c: &usize| reach_rect(&self.nodes[c]).contains(p);
+            let next = match self.bands.get(&(best as u32)) {
+                Some(band) => band.near(&self.nodes[best], &Rect::new(p[0], p[1], 0.0, 0.0)).into_iter().find(inside),
+                None => self.children(best).find(inside),
+            };
+            match next {
+                Some(c) => best = c,
+                None => return Some(best),
             }
         }
-        Some(best)
     }
 
     pub fn visit_visible(&self, view: &Rect, mut f: impl FnMut(usize, &Node) -> bool) {
-        let mut i = 0usize;
-        while i < self.nodes.len() {
+        self.visit_within(0, self.nodes.len(), view, &mut f);
+    }
+
+    fn visit_within(&self, mut i: usize, end: usize, view: &Rect, f: &mut impl FnMut(usize, &Node) -> bool) {
+        while i < end {
             let n = &self.nodes[i];
-            let mut r = n.rect;
-            if !n.is_dir() {
-                r.y -= FILE_LABEL_H;
-                r.h += FILE_LABEL_H;
-            }
-            if r.intersects(view) && f(i, n) {
-                i += 1;
-            } else {
+            if !(reach_rect(n).intersects(view) && f(i, n)) {
                 i = n.subtree_end as usize;
+                continue;
             }
+            let Some(band) = self.bands.get(&(i as u32)) else {
+                i += 1;
+                continue;
+            };
+            for c in band.near(n, view) {
+                self.visit_within(c, self.nodes[c].subtree_end as usize, view, f);
+            }
+            i = n.subtree_end as usize;
         }
     }
 
@@ -1498,5 +1655,404 @@ mod group_tests {
         let between = layout.groups(small.w.max(small.h) + 1.0, None);
         assert_eq!(of(&between, "a/c/y.rs"), node("a/c"), "only the folders smaller than the size fold");
         assert_ne!(of(&between, "a/b/x.rs"), node("a"));
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::scan::{scan, ScanOptions};
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    fn sorted_raise(segs: &[(f32, f32, f32)], x: f32, w: f32, top: f32) -> Vec<(f32, f32, f32)> {
+        let end = x + w;
+        let mut out = Vec::new();
+        for &(sx, sy, sw) in segs {
+            let se = sx + sw;
+            if se <= x || sx >= end {
+                out.push((sx, sy, sw));
+                continue;
+            }
+            if sx < x {
+                out.push((sx, sy, x - sx));
+            }
+            if se > end {
+                out.push((end, sy, se - end));
+            }
+        }
+        out.push((x, top, w));
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f32, f32, f32)> = Vec::new();
+        for s in out {
+            if let Some(last) = merged.last_mut() {
+                if (last.1 - s.1).abs() < 0.01 && (last.0 + last.2 - s.0).abs() < 0.01 {
+                    last.2 += s.2;
+                    continue;
+                }
+            }
+            merged.push(s);
+        }
+        merged
+    }
+
+    #[test]
+    fn the_skyline_rises_in_place_as_the_sorted_rebuild_did() {
+        let mut rng = Lcg(7);
+        for width in [300.0f32, 1000.0, 4096.0] {
+            let mut sky = Skyline::new(width);
+            for _ in 0..3000 {
+                let w = [20.0, 40.0, 60.0, 100.0, 250.0][rng.next(5) as usize] + rng.next(3) as f32 * 0.5;
+                let h = 10.0 + rng.next(200) as f32;
+                let before = sky.segs.clone();
+                let (x, y) = sky.place(w, h);
+                assert_eq!(sky.segs, sorted_raise(&before, x, w, y + h));
+            }
+            let mut sky = Skyline::new(width);
+            for _ in 0..3000 {
+                let w = 10.0 * (1 + rng.next(8)) as f32;
+                let x = 10.0 * rng.next(((width - w) / 10.0) as u64 + 1) as f32;
+                let top = 10.0 * rng.next(4) as f32;
+                let before = sky.segs.clone();
+                sky.raise(x, w, top);
+                assert_eq!(sky.segs, sorted_raise(&before, x, w, top));
+            }
+        }
+    }
+
+    fn walked(l: &Layout, view: &Rect, f: &mut impl FnMut(usize, &Node) -> bool) {
+        let mut i = 0usize;
+        while i < l.nodes.len() {
+            let n = &l.nodes[i];
+            if reach_rect(n).intersects(view) && f(i, n) {
+                i += 1;
+            } else {
+                i = n.subtree_end as usize;
+            }
+        }
+    }
+
+    fn walked_hit(l: &Layout, p: [f32; 2]) -> Option<usize> {
+        if !l.nodes.first()?.rect.contains(p) {
+            return None;
+        }
+        let (mut best, mut i, mut end) = (0usize, 1usize, l.nodes[0].subtree_end as usize);
+        while i < end {
+            let n = &l.nodes[i];
+            if reach_rect(n).contains(p) {
+                (best, end, i) = (i, n.subtree_end as usize, i + 1);
+            } else {
+                i = n.subtree_end as usize;
+            }
+        }
+        Some(best)
+    }
+
+    fn put(nodes: &mut Vec<Node>, kind: NodeKind, at: [f32; 2], offset: [f32; 2], slot: [f32; 2], parent: Option<u32>) {
+        nodes.push(Node {
+            kind,
+            name: String::new(),
+            rel_path: nodes.len().to_string(),
+            rect: place_rect(kind, at[0], at[1], slot),
+            depth: parent.map_or(0, |p| nodes[p as usize].depth + 1),
+            parent,
+            subtree_end: nodes.len() as u32 + 1,
+            col_stride: 0.0,
+            fold: ONE_COLUMN,
+            gutter: 0.0,
+            wrap: None,
+            collapsed: false,
+            files: 0,
+            lines: 0,
+            offset,
+            slot,
+        });
+    }
+
+    fn wide_folder(count: usize, rng: &mut Lcg) -> Layout {
+        let size = |rng: &mut Lcg| [20.0 + rng.next(300) as f32, FILE_LABEL_H + 10.0 + rng.next(600) as f32];
+        let mut inner = Skyline::new(3000.0);
+        let kids: Vec<([f32; 2], [f32; 2])> = (0..400)
+            .map(|_| {
+                let s = size(rng);
+                let (x, y) = inner.place(s[0], s[1]);
+                ([x, y], s)
+            })
+            .collect();
+        let inner_slot = [3000.0, inner.segs.iter().map(|s| s.1).fold(0.0, f32::max)];
+        let mut sky = Skyline::new(40_000.0);
+        let (dx, dy) = sky.place(inner_slot[0], inner_slot[1]);
+        let mut nodes = Vec::new();
+        put(&mut nodes, NodeKind::Dir, [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], None);
+        put(&mut nodes, NodeKind::Dir, [dx, dy], [dx, dy], inner_slot, Some(0));
+        for (fi, (o, s)) in kids.into_iter().enumerate() {
+            put(&mut nodes, NodeKind::File(fi), [dx + o[0], dy + o[1]], o, s, Some(1));
+        }
+        nodes[1].subtree_end = nodes.len() as u32;
+        for fi in 0..count {
+            let s = size(rng);
+            let (x, y) = sky.place(s[0], s[1]);
+            put(&mut nodes, NodeKind::File(400 + fi), [x, y], [x, y], s, Some(0));
+        }
+        let slot = [40_000.0, sky.segs.iter().map(|s| s.1).fold(0.0, f32::max)];
+        let end = nodes.len() as u32;
+        let root = &mut nodes[0];
+        (root.rect, root.slot, root.subtree_end) = (Rect::new(0.0, 0.0, slot[0], slot[1]), slot, end);
+        let mut layout = Layout { nodes, ..Default::default() };
+        layout.index_bands();
+        layout
+    }
+
+    #[test]
+    fn a_folder_of_fifty_thousand_shows_and_hits_what_the_walk_did() {
+        let mut rng = Lcg(11);
+        let l = wide_folder(50_000, &mut rng);
+        assert!(l.bands.contains_key(&0) && l.bands.contains_key(&1) && l.bands.len() == 2);
+        let b = l.nodes[0].rect;
+        let mut seen = 0;
+        for k in 0..400 {
+            let (w, h) = [(800.0, 600.0), (4000.0, 3000.0), (40.0, 40.0), (40_000.0, 200.0)][k % 4];
+            let view = Rect::new(rng.next(b.w as u64) as f32 - w / 2.0, rng.next(b.h as u64) as f32 - h / 2.0, w, h);
+            let open = k % 3 != 0;
+            let (mut fast, mut slow) = (Vec::new(), Vec::new());
+            l.visit_visible(&view, |i, _| {
+                fast.push(i);
+                open || i != 1
+            });
+            walked(&l, &view, &mut |i, _| {
+                slow.push(i);
+                open || i != 1
+            });
+            assert_eq!(fast, slow);
+            seen += fast.len();
+            let p = [rng.next(b.w as u64) as f32, rng.next(b.h as u64) as f32];
+            assert_eq!(l.hit(p), walked_hit(&l, p));
+        }
+        assert!(seen > 1000);
+        for i in (0..l.nodes.len()).step_by(97) {
+            let r = reach_rect(&l.nodes[i]);
+            for p in [[r.x, r.y], [r.right(), r.bottom()], r.center()] {
+                assert_eq!(l.hit(p), walked_hit(&l, p));
+            }
+        }
+    }
+
+    fn temp_repo(tag: &str, files: &[(String, String)]) -> Repo {
+        let dir = std::env::temp_dir().join(format!("code-canvas-relay-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in files {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let repo = scan(&dir, &ScanOptions::default(), None);
+        std::fs::remove_dir_all(&dir).ok();
+        repo
+    }
+
+    fn mixed_repo(tag: &str) -> Repo {
+        let mut files: Vec<(String, String)> = [
+            ("a/b/c/deep.rs", 3),
+            ("a/b/c/other.rs", 9),
+            ("src/main.rs", 40),
+            ("src/util/x.rs", 12),
+            ("src/util/y.rs", 80),
+            ("src/util/inner/z.rs", 5),
+            ("docs/one.md", 7),
+            ("docs/two/three.md", 20),
+            ("README.md", 2),
+        ]
+        .iter()
+        .map(|&(p, lines)| (p.to_string(), "let x = 1;\n".repeat(lines)))
+        .collect();
+        files.extend((0..300).map(|i| (format!("wide/f{i:03}.rs"), "fn f() {}\n".repeat(1 + i % 37))));
+        temp_repo(tag, &files)
+    }
+
+    fn assert_same(now: &Layout, built: &Layout) {
+        let wrong = now.differences(built);
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(now.nodes.len(), built.nodes.len());
+        for (a, b) in now.nodes.iter().zip(&built.nodes) {
+            let key = |n: &Node| {
+                (n.kind, n.rel_path.clone(), n.rect, n.offset, n.slot, n.subtree_end, n.parent, n.fold, n.lines)
+            };
+            assert_eq!(key(a), key(b));
+        }
+        assert_eq!(now.dir_node, built.dir_node);
+        assert_eq!((&now.file_node, &now.file_anchor), (&built.file_node, &built.file_anchor));
+        assert_eq!(now.inner_lines, built.inner_lines);
+        let bands = |l: &Layout| {
+            let mut out: Vec<_> =
+                l.bands.iter().map(|(p, b)| (*p, b.kids.clone(), b.top.clone(), b.reach.clone())).collect();
+            out.sort_by_key(|b| b.0);
+            out
+        };
+        assert_eq!(bands(now), bands(built));
+    }
+
+    fn assert_kept(old: &Layout, now: &Layout, from: &[u32]) {
+        assert_eq!(from.len(), now.nodes.len());
+        for (i, &was) in from.iter().enumerate().filter(|(_, was)| **was != NONE) {
+            let (a, b) = (&old.nodes[was as usize], &now.nodes[i]);
+            assert_eq!((a.kind, &a.rel_path, a.slot), (b.kind, &b.rel_path, b.slot));
+        }
+    }
+
+    type Step = fn(&mut LayoutFilter);
+
+    #[test]
+    fn folding_hiding_and_filtering_lay_out_only_their_folders_and_match_a_whole_layout() {
+        let repo = mixed_repo("refilter");
+        let file = |name: &str| repo.file_index(name).unwrap() as u32;
+        let mut layout = Layout::build_filtered(&repo, &LayoutFilter::default());
+        assert!(layout.bands.contains_key(&layout.dir_node["wide"]));
+        let mut filter = LayoutFilter::default();
+        let steps: [Step; 14] = [
+            |f| {
+                f.collapsed.insert("src".into());
+            },
+            |f| {
+                f.collapsed.insert("src/util".into());
+            },
+            |f| {
+                f.collapsed.remove("src");
+            },
+            |f| {
+                f.collapsed.insert("a/b/c".into());
+            },
+            |f| {
+                f.hidden.insert("README.md".into());
+            },
+            |f| {
+                f.hidden.insert("docs".into());
+            },
+            |f| {
+                f.hidden.insert("wide/f007.rs".into());
+            },
+            |f| {
+                f.collapsed.insert("wide".into());
+            },
+            |f| f.hidden.clear(),
+            |f| {
+                f.collapsed.remove("wide");
+            },
+            |f| {
+                f.hidden.insert("src/util/inner".into());
+            },
+            |f| f.collapsed.clear(),
+            |f| f.collapsed.extend(["a/b/c", "src", "docs", "wide"].map(String::from)),
+            |f| f.collapsed.clear(),
+        ];
+        for step in steps {
+            step(&mut filter);
+            let old = layout.clone();
+            let from = layout.refilter(&repo, &filter, None).expect("laid out around the change");
+            assert_kept(&old, &layout, &from);
+            assert!(from.iter().any(|&was| was != NONE));
+            assert_same(&layout, &Layout::build_filtered(&repo, &filter));
+        }
+
+        filter.only_files = Some([file("src/main.rs"), file("wide/f001.rs"), file("docs/one.md")].into());
+        assert!(layout.refilter(&repo, &filter, None).is_none(), "showing a few of all is laid out whole");
+        layout = Layout::build_filtered(&repo, &filter);
+        for now in [
+            vec![file("src/main.rs"), file("wide/f001.rs"), file("wide/f002.rs")],
+            vec![file("src/util/x.rs"), file("a/b/c/deep.rs")],
+            vec![file("src/util/x.rs"), file("a/b/c/deep.rs"), file("a/b/c/other.rs"), file("README.md")],
+        ] {
+            filter.only_files = Some(now.into_iter().collect());
+            let old = layout.clone();
+            let from = layout.refilter(&repo, &filter, None).expect("laid out around the files that came or went");
+            assert_kept(&old, &layout, &from);
+            assert_same(&layout, &Layout::build_filtered(&repo, &filter));
+        }
+        filter.only_files = None;
+        assert!(layout.refilter(&repo, &filter, None).is_none(), "showing all again is laid out whole");
+    }
+
+    #[test]
+    fn a_save_in_a_folded_or_filtered_folder_matches_a_whole_layout() {
+        let mut repo = mixed_repo("saves");
+        let opts = ScanOptions::default();
+        let file = |repo: &Repo, name: &str| repo.file_index(name).unwrap();
+        let mut filter = LayoutFilter::default();
+        filter.collapsed.extend(["src".to_string(), "wide".to_string()]);
+        let mut layout = Layout::build_filtered(&repo, &filter);
+        let x = file(&repo, "src/util/x.rs");
+        repo.replace_source(x, &"let y = 2;\n".repeat(500), &opts);
+        let src = layout.dir_node["src"];
+        let moved = layout.resize_file(&repo, &filter, x).expect("only the folder's sum");
+        assert!(moved.iter().any(|r| r.contains(&src)));
+        assert_same(&layout, &Layout::build_filtered(&repo, &filter));
+
+        let w = file(&repo, "wide/f123.rs");
+        filter.collapsed.remove("wide");
+        let old = layout.clone();
+        repo.replace_source(w, &"fn g() {}\n".repeat(333), &opts);
+        let from = layout.refilter(&repo, &filter, Some(w)).expect("its folders laid out again");
+        assert_kept(&old, &layout, &from);
+        assert_eq!(from[layout.file_node[w] as usize], NONE, "the saved card is drawn again");
+        assert_same(&layout, &Layout::build_filtered(&repo, &filter));
+
+        filter.only_files = Some([x as u32, w as u32, file(&repo, "wide/f001.rs") as u32].into());
+        filter.collapsed.clear();
+        layout = Layout::build_filtered(&repo, &filter);
+        repo.replace_source(w, &"fn g() {}\n".repeat(20), &opts);
+        let mut again = layout.clone();
+        layout.resize_file(&repo, &filter, w).expect("in place with a filter on");
+        assert_same(&layout, &Layout::build_filtered(&repo, &filter));
+        again.refilter(&repo, &filter, Some(w)).expect("its folders laid out again");
+        assert_same(&again, &Layout::build_filtered(&repo, &filter));
+
+        let other = LayoutFilter { only_files: Some([x as u32].into()), ..filter.clone() };
+        assert!(layout.resize_file(&repo, &other, w).is_none(), "a filter that changed is laid out first");
+    }
+
+    #[test]
+    fn a_wide_folder_keeps_its_rows_after_a_card_grows() {
+        let mut repo = mixed_repo("rows");
+        let filter = LayoutFilter::default();
+        let mut layout = Layout::build_filtered(&repo, &filter);
+        let f = repo.file_index("wide/f150.rs").unwrap();
+        repo.replace_source(f, &"fn h() {}\n".repeat(900), &ScanOptions::default());
+        layout.resize_file(&repo, &filter, f).expect("in place");
+        assert!(layout.differences(&Layout::build_filtered(&repo, &filter)).is_empty());
+        let b = layout.nodes[0].rect;
+        let mut rng = Lcg(3);
+        for _ in 0..200 {
+            let view = Rect::new(rng.next(b.w as u64 + 1) as f32, rng.next(b.h as u64 + 1) as f32, 300.0, 200.0);
+            let (mut fast, mut slow) = (Vec::new(), Vec::new());
+            layout.visit_visible(&view, |i, _| {
+                fast.push(i);
+                true
+            });
+            walked(&layout, &view, &mut |i, _| {
+                slow.push(i);
+                true
+            });
+            assert_eq!(fast, slow);
+            let p = [view.x, view.y];
+            assert_eq!(layout.hit(p), walked_hit(&layout, p));
+        }
+    }
+
+    #[test]
+    fn a_wrapped_text_is_kept_until_the_file_changes() {
+        let long = format!("{}\n", "x".repeat(400));
+        let mut repo = temp_repo("wraps", &[("long.txt".to_string(), long.repeat(3))]);
+        let first = wrap_if(&repo.files[0], true).expect("a line of 400 columns wraps");
+        let again = wrap_if(&repo.files[0], true).expect("still wraps");
+        assert!(Arc::ptr_eq(&first, &again));
+        repo.replace_source(0, &long.repeat(4), &ScanOptions::default());
+        let changed = wrap_if(&repo.files[0], true).expect("still wraps");
+        assert!(!Arc::ptr_eq(&first, &changed));
     }
 }

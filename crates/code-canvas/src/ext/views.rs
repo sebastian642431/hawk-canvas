@@ -30,6 +30,22 @@ pub struct Lens {
 pub struct FileLenses {
     pub path: String,
     pub items: Vec<Lens>,
+    pub lines: Vec<(u32, std::ops::Range<usize>)>,
+}
+
+impl FileLenses {
+    fn new(path: String, mut items: Vec<Lens>) -> Self {
+        items.sort_by_key(|lens| (lens.line, lens.col));
+        let mut lines = Vec::new();
+        let mut start = 0;
+        while start < items.len() {
+            let line = items[start].line;
+            let end = start + items[start..].partition_point(|lens| lens.line == line);
+            lines.push((line, start..end));
+            start = end;
+        }
+        Self { path, items, lines }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -279,15 +295,21 @@ impl Extensions {
         self.views.trees.clear();
     }
 
-    pub fn lenses_under<'a>(&'a self, root: &Path) -> impl Iterator<Item = (&'a str, &'a FileLenses)> + 'a {
-        let prefix = super::folder_prefix(root);
-        let len = prefix.len();
-        let show = self.views.show_lenses;
-        self.views
-            .lenses
-            .iter()
-            .filter(move |(key, l)| show && key.starts_with(&prefix) && l.path.len() == key.len())
-            .filter_map(move |(_, l)| Some((l.path.get(len..)?, l)))
+    pub fn file_lenses(&self, path: &Path) -> Option<&FileLenses> {
+        if !self.views.show_lenses {
+            return None;
+        }
+        let key = path_key(&path.to_string_lossy());
+        self.views.lenses.get(&key).filter(|file| path_key(&file.path) == key)
+    }
+
+    pub fn decorations_for(&self, path: &Path) -> impl Iterator<Item = &super::FileDecorations> {
+        let key = path_key(&path.to_string_lossy());
+        self.decorations
+            .get(&key)
+            .into_iter()
+            .chain(self.own_decorations.get(&key))
+            .filter(move |file| path_key(&file.path) == key)
     }
 
     /// The lenses of a line of a file (0-based), in the order they are drawn.
@@ -520,7 +542,7 @@ impl Extensions {
                     log::info!("{} code lenses for {name}", items.len());
                 }
                 let shown = path.to_string_lossy().replace('\\', "/");
-                self.views.lenses.insert(key, FileLenses { path: shown, items });
+                self.views.lenses.insert(key, FileLenses::new(shown, items));
                 self.revision += 1;
             }
             Asked::RunLens(title) => {
@@ -576,6 +598,51 @@ impl Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lenses_are_grouped_and_sorted_when_received() {
+        let lens = |line, col| Lens {
+            id: format!("{line}:{col}"),
+            line,
+            col,
+            title: "Run".into(),
+            tooltip: String::new(),
+            runs: true,
+        };
+        let file = FileLenses::new("a.rs".into(), vec![lens(9, 2), lens(1, 4), lens(9, 0), lens(1, 1)]);
+        assert_eq!(file.lines, vec![(1, 0..2), (9, 2..4)]);
+        assert_eq!(
+            file.items.iter().map(|lens| (lens.line, lens.col)).collect::<Vec<_>>(),
+            vec![(1, 1), (1, 4), (9, 0), (9, 2)]
+        );
+        assert!(FileLenses::new("a.rs".into(), Vec::new()).lines.is_empty());
+    }
+
+    #[test]
+    fn per_file_overlay_lookup_keeps_own_decorations_and_observes_removal() {
+        let mut ext = Extensions::new(
+            std::env::temp_dir().join("code-canvas-test-overlay-index"),
+            super::super::Waker::new(|| {}),
+        );
+        let path = Path::new("C:/work/a.rs");
+        let key = path_key(&path.to_string_lossy());
+        let file =
+            || super::super::FileDecorations { path: path.to_string_lossy().into_owned(), by_type: HashMap::new() };
+        ext.decorations.insert(key.clone(), file());
+        ext.own_decorations.insert(key.clone(), file());
+        for index in 0..10_000 {
+            ext.decorations.insert(format!("C:/offscreen/{index}.rs"), file());
+        }
+        assert_eq!(ext.decorations_for(path).count(), 2);
+        ext.decorations.remove(&key);
+        assert_eq!(ext.decorations_for(path).count(), 1);
+        ext.own_decorations.remove(&key);
+        assert_eq!(ext.decorations_for(path).count(), 0);
+        ext.views.lenses.insert(key, FileLenses::new(path.to_string_lossy().into_owned(), Vec::new()));
+        assert!(ext.file_lenses(path).is_some());
+        ext.set_show_lenses(false);
+        assert!(ext.file_lenses(path).is_none());
+    }
 
     #[test]
     fn lens_titles_lose_their_codicons() {

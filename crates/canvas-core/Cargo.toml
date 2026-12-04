@@ -8,4 +8,5 @@ license.workspace = true
 ignore.workspace = true
 rayon.workspace = true
 regex.workspace = true
+rustc-hash.workspace = true
 log.workspace = true

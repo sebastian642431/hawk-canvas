@@ -449,6 +449,7 @@ dependencies = [
  "log",
  "rayon",
  "regex",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
