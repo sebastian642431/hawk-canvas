@@ -2031,6 +2031,14 @@ impl Page {
         let selected = self.selected_names();
         let PageState::Ready(r) = &mut self.state else { return false };
         let Some(index) = r.repo.file_index(rel_path) else { return false };
+        let defs_before: Vec<(usize, usize)> = self
+            .selections
+            .iter()
+            .map(|s| {
+                let defs = r.repo.symbols.defs(r.repo.sym_name(s.sym));
+                (defs.len(), defs.iter().filter(|d| d.file == index as u32).count())
+            })
+            .collect();
         r.repo.reload_file(index, &ScanOptions::default());
         let read = started.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
@@ -2049,7 +2057,7 @@ impl Page {
         let imports = format!(", read and indexed {read:.2} ms, imports {ms:.2} ms{edges}{reordered}");
         self.search = None;
         self.grep.touched(rel_path);
-        self.select_again(selected);
+        self.select_after_save(selected, index as u32, defs_before);
         self.card_changed(index, rel_path, why, started, gpu, filters, &imports);
         true
     }
@@ -2144,7 +2152,13 @@ impl Page {
             return false;
         }
         let Some(r) = self.ready() else { return false };
-        let mut rel = r.repo.relations(sym, clicked);
+        let rel = r.repo.relations(sym, clicked);
+        self.keep_selection(sym, rel);
+        true
+    }
+
+    fn keep_selection(&mut self, sym: SymRef, mut rel: Relations) {
+        let Some(r) = self.ready() else { return };
         let of_file = |at: &Site| self.line_of(&r.repo.files[at.file as usize].rel_path, at.line).is_some();
         rel.items
             .retain(|item| matches!(item.kind, RelKind::Definition | RelKind::Implementation) || of_file(&item.from));
@@ -2157,7 +2171,6 @@ impl Page {
         );
         self.selections.push(Selection { sym, rel, outside: 0 });
         self.want_exact.push(sym);
-        true
     }
 
     pub fn use_site(&self, sym: SymRef) -> Option<(PathBuf, u32, u32)> {
@@ -2177,19 +2190,46 @@ impl Page {
         self.selections.iter().map(named).collect()
     }
 
+    fn named_again(&self, rel: &str, name: &str, line: u32) -> Option<SymRef> {
+        let r = self.ready()?;
+        let file = r.repo.file_index(rel)? as u32;
+        let defs = r.repo.symbols.defs(name);
+        let here = defs.iter().copied().filter(|sym| sym.file == file);
+        here.min_by_key(|sym| r.repo.sym_site(*sym).line.abs_diff(line))
+    }
+
     fn select_again(&mut self, names: Vec<(String, String, u32)>) {
         self.selections.clear();
         self.want_exact.clear();
-        self.want_exact.clear();
         for (rel, name, line) in names {
-            let found = self.ready().and_then(|r| {
-                let file = r.repo.file_index(&rel)? as u32;
-                let defs = r.repo.symbols.defs(&name);
-                let here = defs.iter().copied().filter(|sym| sym.file == file);
-                here.min_by_key(|sym| r.repo.sym_site(*sym).line.abs_diff(line))
-            });
-            if let Some(sym) = found {
+            if let Some(sym) = self.named_again(&rel, &name, line) {
                 self.toggle_symbol(sym, None);
+            }
+        }
+        self.curves_dirty = true;
+    }
+
+    fn select_after_save(&mut self, names: Vec<(String, String, u32)>, file: u32, before: Vec<(usize, usize)>) {
+        let old = std::mem::take(&mut self.selections);
+        self.want_exact.clear();
+        for (((rel, name, line), prev), (total, here)) in names.into_iter().zip(old).zip(before) {
+            let Some(sym) = self.named_again(&rel, &name, line) else { continue };
+            let again = self.ready().and_then(|r| {
+                let defs = r.repo.symbols.defs(&name);
+                let now_here = defs.iter().filter(|d| d.file == file).count();
+                let quiet = (here == 0 && now_here == 0) || (total == 1 && defs.len() == 1);
+                let usable = quiet && !prev.rel.truncated && !prev.rel.exact.contains(&true);
+                let fresh = !self.selections.iter().any(|s| s.sym == sym);
+                (usable && fresh).then(|| r.repo.relations_again(sym, None, &prev.rel, file))
+            });
+            match again {
+                Some(rel) => {
+                    self.curves_dirty = true;
+                    self.keep_selection(sym, rel);
+                }
+                None => {
+                    self.toggle_symbol(sym, None);
+                }
             }
         }
         self.curves_dirty = true;

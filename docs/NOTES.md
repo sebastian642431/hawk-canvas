@@ -4137,3 +4137,37 @@ user's screen. Production spawns of console programs already set the flag.
   `--check`: collapse one folder, a save inside it, expand it again, and a filter change
   and save with a filter active.
 - On the cargo registry (53k files, 62k boxes) collapse takes about 17 ms and expand about 17 ms, against a whole layout of 71 ms plus a new scene of 82 ms. The 5 ms target is not met. Relay still walks every kept node once (Flat::keep, the old-to-new map, finish and the bands). A filter change takes 0.8 ms (whole layout 21 ms), and a save with a filter active takes 0.24 ms.
+
+## Incremental deps, symbols and relations (W2-D)
+- deps: `update_files`, `insert_file` and `remove_file` swap only the changed files' edges
+  (`replace_edges`): the edge list, `by_to` and the per-target counts are rebuilt by one
+  linear merge, and cycles are found again only in a region: the old cycles of changed
+  files that lost an edge inside their cycle, plus, for each changed file with a new edge
+  whose target reaches back to it, the files on both its forward and backward walk. A new
+  cycle spanning several old ones must contain such an edge, so the region is a union of
+  whole old and whole new cycles; Tarjan runs on it alone and its cycles get fresh ids
+  (`next_cycle`), so `Deps` compares cycles as partitions (custom `PartialEq`), not by id.
+- The Java/Kotlin suffix index lives in `Deps::java` (FxHash of the path suffix, with a count;
+  only count 1 resolves) and is kept up to date on insert/remove instead of rebuilt per update.
+  The path index uses FxHashMap. `naming()` only rescans importers whose language can point
+  at the target (Python only at .py, Java/Kotlin only at Java/Kotlin, JS/C/Rust at anything).
+- Tests compare the incremental path with a full build after random edits (fixed seeds):
+  `edges_swapped_one_file_at_a_time_match_the_graph_built_again` and
+  `random_edits_made_and_deleted_files_match_everything_built_again` (files made, typed in,
+  written and deleted in TS, Java, C, Python and Rust).
+- Symbol index: a file's names are taken out and put back as one sorted batch (`take_all`,
+  `put_all`), merged into the sorted `added`/`gone` lists, instead of one Vec insert each
+  (quadratic for big files). The full build runs on the scan pool, not the global one.
+- Relations: the repo-wide search runs in chunks of 1024 files and stops once references and
+  incoming calls both passed `MAX_PER_KIND`; each file stops at MAX+1 of a kind; giving the
+  same items and `truncated` as before. Definition checks use a sorted list of name starts
+  (binary search) instead of a scan over the file's symbols per occurrence. Implementations
+  are capped too. After a save, a selection whose name the saved file neither defines nor
+  stops defining (or that has exactly one definition before and after) keeps the uses found
+  in the other files and searches only the saved file again (`relations_again`); a cut,
+  exact (language-server) or otherwise changed selection is searched again in full. The
+  search stays on the UI thread: `Repo` is owned by the page and not shared with workers.
+- `on_disk_changes`: the watcher's batches are sorted out (is_file, exists, `git
+  check-ignore`) on a "disk looks" worker thread (app/disk_looks.rs); the frame loop takes
+  the answers in. Direct callers (saving over a changed file, sharing, branch switch end,
+  follow again) still take the change in at once, since they act on it right after.
