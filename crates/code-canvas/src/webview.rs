@@ -479,10 +479,15 @@ mod platform {
         let range = request.headers().get("Range").and_then(|v| v.to_str().ok()).and_then(parse_range);
         match range {
             Some((from, to)) => serve_range(&real, from, to),
-            None => match std::fs::read(&real) {
-                Ok(bytes) => respond(200, mime(&real), bytes),
-                Err(_) => respond(404, "text/plain", Vec::new()),
-            },
+            None => {
+                if std::fs::metadata(&real).map(|m| m.len() > MAX_SERVED).unwrap_or(false) {
+                    return respond(413, "text/plain", b"file too big".to_vec());
+                }
+                match std::fs::read(&real) {
+                    Ok(bytes) => respond(200, mime(&real), bytes),
+                    Err(_) => respond(404, "text/plain", Vec::new()),
+                }
+            }
         }
     }
 
@@ -491,11 +496,16 @@ mod platform {
         Some((from.trim().parse().ok()?, to.trim().parse().ok()))
     }
 
+    const MAX_SERVED: u64 = 256 * 1024 * 1024;
+
     fn serve_range(path: &Path, from: u64, to: Option<u64>) -> Response<Cow<'static, [u8]>> {
         use std::io::{Read, Seek, SeekFrom};
         const PIECE: u64 = 4 * 1024 * 1024;
         let Ok(mut file) = std::fs::File::open(path) else { return respond(404, "text/plain", Vec::new()) };
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if size > MAX_SERVED {
+            return respond(413, "text/plain", b"file too big".to_vec());
+        }
         if from >= size {
             return Response::builder()
                 .status(416)
@@ -696,7 +706,10 @@ mod platform {
             WebViewBuilder::new()
                 .with_bounds(bounds(area))
                 .with_https_scheme(true)
-                .with_custom_protocol("ccres".into(), move |_id, request| serve(&shared, &request))
+                .with_asynchronous_custom_protocol("ccres".into(), move |_id, request, responder| {
+                    let shared = shared.clone();
+                    std::thread::spawn(move || responder.respond(serve(&shared, &request)));
+                })
                 .with_initialization_script(format!(
                     "window.__ccTheme = {};\nwindow.__ccFollow = {};\n{INIT_JS}",
                     theme_json(),

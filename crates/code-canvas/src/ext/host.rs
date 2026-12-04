@@ -2,8 +2,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
@@ -46,6 +47,7 @@ pub struct Host {
     child: Child,
     _job: Option<job::Job>,
     out: Option<mpsc::Sender<String>>,
+    backlog: Arc<AtomicUsize>,
     pub rx: Receiver<HostEvent>,
 }
 
@@ -236,9 +238,12 @@ impl Host {
         let job = job::Job::holding(&child);
         let stdin: Option<ChildStdin> = child.stdin.take();
         let (out, lines) = mpsc::channel::<String>();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let drained = backlog.clone();
         std::thread::spawn(move || {
             let Some(mut stdin) = stdin else { return };
             for line in lines {
+                drained.fetch_sub(1, Ordering::Relaxed);
                 if stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_err() {
                     break;
                 }
@@ -277,14 +282,19 @@ impl Host {
             let _ = tx.send(HostEvent::Exited);
             waker.wake();
         });
-        Ok(Host { child, _job: job, out: Some(out), rx })
+        Ok(Host { child, _job: job, out: Some(out), backlog, rx })
     }
 
     pub fn send(&mut self, message: &Value) -> bool {
         let Some(out) = self.out.as_ref() else { return false };
         let mut line = message.to_string();
         line.push('\n');
+        self.backlog.fetch_add(1, Ordering::Relaxed);
         out.send(line).is_ok()
+    }
+
+    pub fn backlog(&self) -> usize {
+        self.backlog.load(Ordering::Relaxed)
     }
 
     pub fn stop(self) {
