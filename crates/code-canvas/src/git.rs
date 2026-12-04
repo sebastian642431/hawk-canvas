@@ -324,7 +324,7 @@ pub fn shows(lines: &[u32], rows: &[Row], line: u32) -> bool {
     row.is_some_and(|row| row.kind != RowKind::Gap && row.line == line)
 }
 
-fn rows_of_lines(rows: &[Row], lines_in_file: usize) -> Vec<u32> {
+pub(crate) fn rows_of_lines(rows: &[Row], lines_in_file: usize) -> Vec<u32> {
     const UNSET: u32 = u32::MAX;
     let mut at = vec![UNSET; lines_in_file];
     for (i, row) in rows.iter().enumerate() {

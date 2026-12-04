@@ -31,6 +31,7 @@ mod markers;
 mod minimap;
 mod plan;
 pub use plan::{PlanCard, PlanEdit, PlanOp, PlanView};
+mod pill;
 mod progress_banner;
 mod rebase_panel;
 mod search_panel;
@@ -758,6 +759,7 @@ pub enum Action {
     InstallUpdate,
     AcceptCompletion(usize),
     SetOnlyChanged(bool),
+    ClassesLens(bool),
     /// With only the changed files shown: also the files of their folders, also their neighbours.
     SetChangedAround {
         folders: bool,
@@ -1160,7 +1162,7 @@ pub fn build(
             };
             file_view::view(ui, st, pages, ext, canvas, area, actions);
         } else if st.prefs.toolbar {
-            toolbar(&ctx, st, canvas, info, actions);
+            toolbar(&ctx, st, canvas, info, pages.get(active).is_some_and(|page| page.classes), actions);
         }
     }
     let focused = ctx.input(|i| i.focused);
@@ -1178,6 +1180,9 @@ pub fn build(
     files_tree::drag_step(&ctx, st, pages.get(active).map(|page| page.root.as_path()), actions);
     let commit_shown = pages.get(active).is_some_and(|page| page.showing.is_some());
     following_bar(&ctx, st, canvas, commit_shown, actions);
+    if !bare && st.tabs.front().is_none() {
+        pill::pill(&ctx, st, canvas, pages.get(active), actions);
+    }
     if !bare && st.prefs.minimap && st.tabs.front().is_none() {
         minimap::minimap(&ctx, st, canvas, pages.get(active), ext, actions);
     }
@@ -4250,7 +4255,14 @@ fn switch_pill(ui: &mut egui::Ui, canvas: Rect, pages: &[Page], active: usize) {
     painter.galley(at, galley, pal().text);
 }
 
-fn toolbar(ctx: &egui::Context, st: &mut UiState, canvas: Rect, info: &FrameInfo, actions: &mut Vec<Action>) {
+fn toolbar(
+    ctx: &egui::Context,
+    st: &mut UiState,
+    canvas: Rect,
+    info: &FrameInfo,
+    classes: bool,
+    actions: &mut Vec<Action>,
+) {
     let pos = Pos2::new(canvas.left() + 12.0, canvas.bottom() - 50.0);
     let resp =
         egui::Area::new(egui::Id::unique("toolbar")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -4329,6 +4341,9 @@ fn toolbar(ctx: &egui::Context, st: &mut UiState, canvas: Rect, info: &FrameInfo
                             actions.push(Action::FormatFile(None));
                         }
                         plan::toolbar_button(ui, st, b, actions);
+                        if icon_button(ui, icons::LIST_TREE, b, classes, pal().hover).on_hover_text("Classes lens: cards show only their types, fields and methods").clicked() {
+                            actions.push(Action::ClassesLens(!classes));
+                        }
                         ui.add_space(4.0);
                         let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
                         ui.painter().rect_filled(sep, 0.0, pal().border);
@@ -5924,6 +5939,8 @@ fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(Strin
         ("Source Control: Open All Commits".into(), Action::Show(Panel::History)),
         ("Source Control: Show Only Changed Files".into(), Action::SetOnlyChanged(true)),
         ("Source Control: Show All Files".into(), Action::SetOnlyChanged(false)),
+        ("View: Classes Lens On".into(), Action::ClassesLens(true)),
+        ("View: Classes Lens Off".into(), Action::ClassesLens(false)),
         ("Source Control: Stop Showing the Commit".into(), Action::ShowCommit(None)),
         ("View: Show or Hide the Interface".into(), Action::ToggleUi),
         ("Sharing: Share This Session or Join One".into(), Action::Share(ShareOp::Panel)),

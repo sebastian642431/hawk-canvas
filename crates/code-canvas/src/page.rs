@@ -167,6 +167,9 @@ pub struct Page {
     pub selections: Vec<Selection>,
     pub want_exact: Vec<SymRef>,
     pub only_connected: bool,
+    pub classes: bool,
+    classes_from: usize,
+    classes_told: bool,
     pub curves_dirty: bool,
     pub search: Option<SearchResults>,
     /// What the Search panel found in the folder's files.
@@ -317,6 +320,13 @@ pub struct Diffed {
     /// Some unchanged lines of the file are folded away.
     folded: bool,
     pub side: DiffSide,
+    pub classes: Option<Box<ClassesView>>,
+}
+
+pub struct ClassesView {
+    real: canvas_core::SourceFile,
+    pub rows: Vec<canvas_core::lens::Row>,
+    pub types: Vec<(u32, String)>,
 }
 
 impl Diffed {
@@ -345,6 +355,8 @@ fn row_seen(rows: &[Row], lines: &[u32], line: u32) -> (u32, bool) {
 }
 
 const MAX_DIFFS: usize = 400;
+
+const CLASSES_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 const SCANS_KEPT_DAYS: u64 = 30;
 
@@ -515,6 +527,9 @@ impl Page {
             selections: Vec::new(),
             want_exact: Vec::new(),
             only_connected: false,
+            classes: false,
+            classes_from: 0,
+            classes_told: false,
             curves_dirty: true,
             search: None,
             grep: Default::default(),
@@ -744,7 +759,7 @@ impl Page {
     /// The rows where the changes of a card showing a diff start; None when it shows the file.
     pub fn change_rows(&self, rel_path: &str) -> Option<Vec<u32>> {
         use crate::git::RowKind;
-        let shown = self.diffs.get(rel_path)?;
+        let shown = self.diffs.get(rel_path).filter(|shown| shown.classes.is_none())?;
         let mut starts = Vec::new();
         let mut was = false;
         for (at, row) in shown.rows.iter().enumerate() {
@@ -774,6 +789,23 @@ impl Page {
         self.diff_stale = true;
     }
 
+    pub fn set_classes(&mut self, on: bool) {
+        if self.classes == on {
+            return;
+        }
+        if !on {
+            log::info!("classes lens: off");
+        }
+        self.classes = on;
+        self.classes_from = 0;
+        self.classes_told = false;
+        self.diff_stale = true;
+    }
+
+    pub fn classes_view(&self, rel_path: &str) -> Option<&ClassesView> {
+        self.diffs.get(rel_path)?.classes.as_deref()
+    }
+
     /// Shows the file of a clicked row of Source Control as the diff of its side; the same row
     /// again stops it.
     pub fn focus_diff(&mut self, rel_path: &str, side: DiffSide) {
@@ -786,7 +818,8 @@ impl Page {
 
     /// The side of the diff the card of the file shows, if it shows one.
     pub fn diff_side(&self, rel_path: &str) -> Option<DiffSide> {
-        self.diffs.get(rel_path).map(|shown| shown.side).filter(|_| self.showing.is_none())
+        let shown = self.diffs.get(rel_path).filter(|shown| shown.classes.is_none());
+        shown.map(|shown| shown.side).filter(|_| self.showing.is_none())
     }
 
     fn side_for(&self, rel_path: &str) -> DiffSide {
@@ -844,7 +877,7 @@ impl Page {
             return false;
         }
         let quiet = self.diff_focus.is_none() && self.showing.is_none();
-        if !self.diff.on && self.diffs.is_empty() && !self.showing_changed && quiet {
+        if !self.diff.on && !self.classes && self.diffs.is_empty() && !self.showing_changed && quiet {
             self.diff_stale = false;
         }
         self.diff_stale && self.ready().is_some()
@@ -922,12 +955,28 @@ impl Page {
         };
         let mut changed = false;
         let keep: HashSet<&str> = wanted.iter().map(String::as_str).collect();
-        let gone: Vec<String> = self.diffs.keys().filter(|rel| !keep.contains(rel.as_str())).cloned().collect();
+        let lens_on = self.classes && self.showing.is_none();
+        let editing = self.editing.as_deref();
+        let held = |rel: &str, shown: &Diffed| {
+            keep.contains(rel) || (lens_on && shown.classes.is_some() && editing != Some(rel))
+        };
+        let gone: Vec<String> =
+            self.diffs.iter().filter(|(rel, shown)| !held(rel, shown)).map(|(rel, _)| rel.clone()).collect();
         for rel in gone {
-            self.diffs.remove(&rel);
-            if let (Some(index), Some(text)) = (r.repo.file_index(&rel), current(&self.editors, &rel)) {
-                r.repo.replace_source(index, &text, &options);
-                changed = true;
+            let Some(shown) = self.diffs.remove(&rel) else { continue };
+            let Some(index) = r.repo.file_index(&rel) else { continue };
+            match shown.classes {
+                Some(view) if r.repo.files[index].numbers.is_some() => {
+                    r.repo.put_file(index, view.real);
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(text) = current(&self.editors, &rel) {
+                        r.repo.replace_source(index, &text, &options);
+                        changed = true;
+                    }
+                }
             }
         }
         let mut here = 0;
@@ -985,7 +1034,7 @@ impl Page {
                     let other = committed.is_some() || side == DiffSide::Staged;
                     let committed = other.then(|| canvas_core::scan::normalise(new).0);
                     let folded = rows.iter().any(|row| row.kind == crate::git::RowKind::Gap);
-                    let shown = Diffed { stamp, rows, lines, plain, committed, symbols, folded, side };
+                    let shown = Diffed { stamp, rows, lines, plain, committed, symbols, folded, side, classes: None };
                     self.diffs.insert(rel.clone(), shown);
                 }
                 None => {
@@ -996,6 +1045,45 @@ impl Page {
                 }
             }
             changed = true;
+        }
+        let mut lensed = 0;
+        let mut more = false;
+        if lens_on {
+            let started = Instant::now();
+            let mut at = self.classes_from.min(r.repo.files.len());
+            while at < r.repo.files.len() {
+                if started.elapsed() > CLASSES_BUDGET {
+                    more = true;
+                    break;
+                }
+                let rel = &r.repo.files[at].rel_path;
+                if keep.contains(rel.as_str()) || editing == Some(rel.as_str()) || self.diffs.contains_key(rel) {
+                    at += 1;
+                    continue;
+                }
+                if let Some((file, view, plain)) = r.repo.lensed_file(at, &options) {
+                    let rel = rel.clone();
+                    let symbols = r.repo.files[at].analysis.symbols.iter().map(|s| (s.line, s.body_end)).collect();
+                    let real = r.repo.put_file(at, file);
+                    let kind = |part| match part {
+                        canvas_core::lens::Part::Fold => crate::git::RowKind::Gap,
+                        _ => crate::git::RowKind::Same,
+                    };
+                    let rows: Vec<Row> =
+                        view.rows.iter().map(|row| Row { kind: kind(row.part), line: row.line }).collect();
+                    let lines = crate::git::rows_of_lines(&rows, real.line_count());
+                    let classes = Some(Box::new(ClassesView { real, rows: view.rows, types: view.types }));
+                    let (stamp, committed, folded, side) = (0, None, false, DiffSide::All);
+                    let shown = Diffed { stamp, rows, lines, plain, committed, symbols, folded, side, classes };
+                    self.diffs.insert(rel, shown);
+                    lensed += 1;
+                    changed = true;
+                }
+                at += 1;
+            }
+            self.classes_from = if more { at } else { 0 };
+        } else {
+            self.classes_from = 0;
         }
         if changed {
             r.tokens.reset();
@@ -1008,8 +1096,16 @@ impl Page {
             self.grep.marks_due = true;
         }
         drop(committed);
-        if changed && self.showing.is_none() {
-            log::info!("what changed is shown inside {} files", self.diffs.len());
+        let lens_files = self.diffs.values().filter(|shown| shown.classes.is_some()).count();
+        if changed && self.showing.is_none() && lens_files < self.diffs.len() {
+            log::info!("what changed is shown inside {} files", self.diffs.len() - lens_files);
+        }
+        if lens_on && !more && (lensed > 0 || !self.classes_told) {
+            self.classes_told = true;
+            log::info!("classes lens: on, {lens_files} files show only their types, fields and methods");
+        }
+        if more {
+            self.diff_stale = true;
         }
         if let Some(showing) = self.showing.as_mut().filter(|showing| !showing.loading) {
             showing.here = here;
@@ -1022,7 +1118,7 @@ impl Page {
             self.relayout(renderer, device, filters);
         }
         self.frame_wanted |= laid;
-        changed || laid
+        changed || laid || more
     }
 
     pub fn unsaved(&self) -> impl Iterator<Item = &Editor> {
