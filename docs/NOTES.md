@@ -4112,3 +4112,10 @@ Remaining scope boundaries:
 Validation: ran rustfmt directly on the two changed Rust files and git diff --check. Did not invoke Cargo, build, execute tests, launch the app, or commit, per task instructions. Added seven unit tests: collision-grid equivalence to linear placement, Unicode fitting/probe bound, fit-cache LRU eviction, relation file grouping/replacement, commit cache refresh, lens grouping/order, and per-file extension lookup/removal with off-screen entries.
 
 Verifier: run workspace formatting/clippy/tests; exercise canvas labels, multi-column/wrapped/diff lenses, collapsed-folder relation chips, rename/reload, switching commits and pages, and both host/application-owned decorations. Measure fixed-viewport overlay cost with growing off-screen annotation and commit counts. Confirm relation invalidation when extension results replace an existing selection. No runtime or performance improvement has been measured in this package.
+
+## Test helpers spawn console programs without a window
+Every console program a test starts (git in the git.rs test repos, cmd mklink in the
+extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
+run from an agent or an IDE, so a child without the flag gets a brand-new console, which
+Windows hands to Windows Terminal: each spawn opened an empty terminal window on the
+user's screen. Production spawns of console programs already set the flag.

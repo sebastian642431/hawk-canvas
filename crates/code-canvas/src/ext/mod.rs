@@ -2844,7 +2844,9 @@ mod tests {
             if std::os::windows::fs::symlink_dir(target, link).is_ok() {
                 return true;
             }
+            use std::os::windows::process::CommandExt;
             let made = std::process::Command::new("cmd")
+                .creation_flags(0x0800_0000)
                 .args(["/c", "mklink", "/J"])
                 .arg(link)
                 .arg(target)
