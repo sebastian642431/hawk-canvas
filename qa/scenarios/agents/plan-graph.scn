@@ -29,9 +29,11 @@ mark all-waiting
 plan run
 wait 2500
 mark t1-working
+wait 450
 agent {"agent":"p1","name":"Claude","task":"Read the parser and list what is odd","action":"wait"}
 wait 1500
 mark t1-needs-you
+wait 800
 plan done t1
 wait 3000
 mark t2-and-t3-working

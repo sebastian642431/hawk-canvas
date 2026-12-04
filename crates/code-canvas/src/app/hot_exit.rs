@@ -173,6 +173,9 @@ impl App {
                     .unwrap_or_default();
                 self.switch_to(index);
                 self.pages[index].focus_compare(&path, disk);
+                log::info!("the compare of {path} is brought into view");
+                let (id, side) = (self.pages[index].id, self.pages[index].diff.side);
+                self.change_when_diffed = Some((id, path, side, Instant::now()));
                 self.request_redraw();
             }
             ui::Answer::Cancel => {}

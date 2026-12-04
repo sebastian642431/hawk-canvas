@@ -1,6 +1,8 @@
 title: The quick open box with @ goes to a symbol of the file in front, # to a symbol of the folder and : to a line; each flies the camera there
 folders: rust-small
 limit: 40
+expect-log: quick '#step_1': 6 symbols
+expect-log: flying to src/steps.rs:
 forbid-log: WARN.*script
 forbid-log: script: ignoring
 forbid-log: panicked
@@ -14,11 +16,14 @@ mark symbols-of-the-file
 wait 450
 press Escape
 wait 400
-quick #fn
+quick #step_1
 wait 600
 mark symbols-of-the-folder
 wait 450
-press Escape
+press Enter
+wait 1200
+mark flown-to-symbol
+wait 450
 wait 400
 quick :3
 wait 600

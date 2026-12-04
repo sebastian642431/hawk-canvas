@@ -307,6 +307,10 @@ impl App {
         let at = Rect::new(center[0] - w * 0.5, center[1] - h * 0.5, w, h);
         let Some(id) = page.web.open_pinned(&url, at, pin, Some(Device::default())) else { return };
         log::info!("a preview opens as card {id}: {url}");
+        let (s, vp) = (self.scale(), self.viewport());
+        if let Some(page) = self.pages.get_mut(self.active) {
+            page.target = Some(Camera::fit(at, clear, vp, 24.0 * s));
+        }
         self.want_web(self.active, id);
     }
 

@@ -5,13 +5,17 @@ expect-log: classes lens: off
 forbid-log: classes lens: on, 0 files
 
 wait 3000
+touch src/shapes.rs pub struct Circle {\n    pub radius: f32,\n}\n\npub struct Square {\n    pub side: f32,\n}\n\nimpl Circle {\n    pub fn area(&self) -> f32 {\n        3.14 * self.radius * self.radius\n    }\n}\n\nimpl Square {\n    pub fn area(&self) -> f32 {\n        self.side * self.side\n    }\n}\n
+wait 2500
 palette View: Classes Lens On
 wait 500
 press enter
 wait 2000
 mark lens-far
 wait 500
-zoom 4
+goto shapes.rs
+wait 1000
+zoom 1.6
 wait 1200
 mark lens-near
 wait 500

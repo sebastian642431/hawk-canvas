@@ -210,6 +210,7 @@ pub fn show(
             _ => in_folder(page, &rest),
         };
         q.cache.key = Some(key);
+        log::info!("quick '{}{}': {} symbols", mode.prefix(), rest, q.cache.rows.len());
     }
     let count = q.cache.rows.len();
     if down && count > 0 {

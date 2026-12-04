@@ -3454,6 +3454,7 @@ impl App {
         let Some(page) = self.pages.get_mut(self.active) else { return };
         let PageState::Ready(r) = &page.state else { return };
         let Some((p, exact)) = r.layout.anchor(&site) else { return };
+        log::info!("flying to {}:{}", r.repo.files[site.file as usize].rel_path, site.line + 1);
         let z = if exact { page.camera.zoom.max(1.25 * s) } else { page.camera.zoom };
         let (sx, sy) = (area.x + area.w * 0.3, area.y + area.h * 0.35);
         page.target = Some(Camera { center: [p[0] - (sx - vp[0] * 0.5) / z, p[1] - (sy - vp[1] * 0.5) / z], zoom: z });

@@ -7,6 +7,7 @@ forbid-log: script: ignoring
 forbid-log: nothing offers
 expect-log: a\.txt was changed by another program: Keep mine, Take disk or Compare
 expect-log: script: Answer\("Compare"\)
+expect-log: the compare of a.txt is brought into view
 expect-log: the unsaved text of a\.txt against the text on disk
 
 wait 3000
