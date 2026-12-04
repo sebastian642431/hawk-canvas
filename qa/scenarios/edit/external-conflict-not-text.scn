@@ -1,0 +1,25 @@
+title: A rewrite in an encoding the editor cannot read as text (a Latin-1 byte) also asks, and Compare shows the unsaved text against the text on disk in the diff card, and nothing is written
+folders: edit-odd
+limit: 50
+forbid-log: cannot edit
+forbid-log: script: ignoring
+forbid-log: nothing offers
+expect-log: a\.txt was changed by another program: Keep mine, Take disk or Compare
+expect-log: script: Answer\("Compare"\)
+expect-log: the unsaved text of a\.txt against the text on disk
+
+wait 3000
+goto a.txt
+wait 800
+edit a.txt 1 1
+type MINE
+wait 600
+rewrite a.txt first of caf\xe9\nsecond of a
+wait 2500
+mark asked
+wait 400
+answer Compare
+wait 1500
+mark compared
+wait 400
+quit

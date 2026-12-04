@@ -237,7 +237,7 @@ points: what a button, a menu or a drag of an icon gets),
 inside the files), `drag <x> <y> <x> <y>` (a drag on the canvas), `find <text>|next|previous|replace <text>|replace-all <text>|close` (the find bar: in the file selected, or
 by name on the canvas when none is), `find-files <text>` (the find bar looking for files and folders by name;
 logs "script: find-files … found <n>"), `find-option case|word|regex|preserve on|off` (its toggles),
-`touch <path> <text>` (a line appended to a file behind
+`rewrite <path> <text>` (the file replaced; \n is a newline and \xNN a raw byte), `touch <path> <text>` (a line appended to a file behind
 the app's back, as another program would), `page <javascript>` (a line of script run in the
 webview on screen),
 `mark <name>` (leaves an empty file `marks/<name>` in the data directory: a sign for whoever watches the

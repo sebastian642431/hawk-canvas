@@ -14,7 +14,7 @@ wait 800
 edit a.txt 1 1
 type MINE
 wait 600
-rewrite a.txt first of caf\xe9\nsecond of a
+rewrite a.txt first line from another program\nsecond of a
 wait 2500
 mark asked
 wait 400
