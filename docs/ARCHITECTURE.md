@@ -94,7 +94,7 @@ costs ~30 µs, so line/token LODs and text can always fetch what is visible.
 
 `symbols::SymbolScanner` rides along the load pass: it sees every line's tokens and
 recognises definitions with small per-language patterns (Rust, JS/TS, Python, Go,
-C-family), finding bodies by brace matching or indentation. A `Symbol` is 20 bytes and
+C-family), finding bodies by brace matching or indentation. A `Symbol` is 24 bytes and
 its name is a slice of the file text.
 
 `refs::SymbolIndex` maps names to definitions for the whole repository.

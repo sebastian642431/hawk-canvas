@@ -114,7 +114,7 @@ pub struct SourceFile {
     pub name: String,
     pub lang: Lang,
     loaded: OnceLock<Loaded>,
-    root: Option<Arc<Path>>,
+    pub(crate) root: Option<Arc<Path>>,
     lines: u32,
     used: AtomicU32,
     pub(crate) idents: Box<[u64]>,
@@ -145,17 +145,17 @@ fn three_bit(a: u8, b: u8, c: u8, bits: usize) -> usize {
     (three.wrapping_mul(0x9e37_79b1) >> 7) as usize & (bits - 1)
 }
 
-pub(crate) fn three_filter(text: &str) -> Box<[u64]> {
+fn three_filter(text: &str) -> Vec<u64> {
     let bits = (text.len() / 2).clamp(64, 1 << 23).next_power_of_two();
     let mut filter = vec![0u64; bits / 64];
     for three in text.as_bytes().windows(3) {
         let bit = three_bit(three[0], three[1], three[2], bits);
         filter[bit / 64] |= 1 << (bit % 64);
     }
-    filter.into_boxed_slice()
+    filter
 }
 
-pub(crate) fn ident_filter(text: &str) -> Box<[u64]> {
+fn ident_filter(text: &str) -> Vec<u64> {
     let bits = (text.len() / 2).clamp(64, 1 << 22).next_power_of_two();
     let mut filter = vec![0u64; bits / 64];
     for ident in text.as_bytes().split(|b| !crate::refs::ident_byte(*b)).filter(|run| !run.is_empty()) {
@@ -163,7 +163,34 @@ pub(crate) fn ident_filter(text: &str) -> Box<[u64]> {
             filter[bit / 64] |= 1 << (bit % 64);
         }
     }
+    filter
+}
+
+const IDENT_FILL: usize = 25;
+const THREE_FILL: usize = 35;
+
+fn fold(mut filter: Vec<u64>, fill: usize, most_words: usize) -> Box<[u64]> {
+    let mut words = filter.len();
+    while words > 1 {
+        let half = words / 2;
+        let set: usize = (0..half).map(|i| (filter[i] | filter[i + half]).count_ones() as usize).sum();
+        if words <= most_words && set * 100 > fill * half * 64 {
+            break;
+        }
+        for i in 0..half {
+            filter[i] |= filter[i + half];
+        }
+        words = half;
+    }
+    filter.truncate(words);
     filter.into_boxed_slice()
+}
+
+pub(crate) type Filters = (Box<[u64]>, Box<[u64]>);
+
+pub(crate) fn filters(text: &str) -> Filters {
+    let most_words = (text.len() / 128).max(1);
+    (fold(ident_filter(text), IDENT_FILL, most_words), fold(three_filter(text), THREE_FILL, most_words))
 }
 
 impl SourceFile {
@@ -173,8 +200,10 @@ impl SourceFile {
     }
 
     fn read(&self) -> Loaded {
-        let raw = self.root.as_ref().and_then(|root| std::fs::read(root.join(&self.rel_path)).ok());
-        let (text, line_starts, _) = normalise(&String::from_utf8_lossy(&raw.unwrap_or_default()));
+        let most = self.stamp.0.max(1 << 20).saturating_mul(4);
+        let path = self.root.as_ref().map(|root| root.join(&self.rel_path));
+        let raw = path.and_then(|path| read_bounded(&path, self.stamp.0, most).ok());
+        let (text, line_starts, _) = normalise_owned(into_text(raw.unwrap_or_default()));
         Loaded::new(text, line_starts).with_lines(self.lines as usize)
     }
 
@@ -245,7 +274,7 @@ impl SourceFile {
             (Some(_), Some(loaded)) => {
                 let bytes = loaded.bytes();
                 if self.idents.is_empty() {
-                    (self.idents, self.threes) = (ident_filter(&loaded.text), three_filter(&loaded.text));
+                    (self.idents, self.threes) = filters(&loaded.text);
                 }
                 self.loaded = OnceLock::new();
                 bytes
@@ -278,16 +307,24 @@ impl SourceFile {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.loaded.get().map_or(0, Loaded::bytes)
-            + self.idents.len() * 8
-            + self.threes.len() * 8
+        use std::mem::size_of;
+        let analysis = &self.analysis;
+        let implemented = self.implemented.iter().map(|(_, name)| size_of::<(u32, Box<str>)>() + name.len());
+        size_of::<SourceFile>()
+            + self.loaded.get().map_or(0, Loaded::bytes)
+            + (self.idents.len() + self.threes.len()) * 8
             + self.names.len()
             + self.name_at.len() * 4
-            + self.analysis.blocks.capacity() * std::mem::size_of::<syntax::Block>()
-            + self.analysis.chunk_in_comment.capacity()
-            + self.analysis.symbols.capacity() * std::mem::size_of::<crate::symbols::Symbol>()
+            + implemented.sum::<usize>()
+            + analysis.blocks.capacity() * size_of::<syntax::Block>()
+            + analysis.painted.as_ref().map_or(0, |painted| painted.len() * size_of::<syntax::Block>())
+            + analysis.chunk_in_comment.capacity()
+            + analysis.symbols.capacity() * size_of::<crate::symbols::Symbol>()
+            + analysis.impl_traits.capacity() * size_of::<(u32, u32, u16)>()
             + self.rel_path.capacity()
             + self.name.capacity()
+            + self.note.as_ref().map_or(0, String::capacity)
+            + self.numbers.as_ref().map_or(0, |numbers| numbers.len() * 4)
     }
 
     pub fn line(&self, i: usize) -> &str {
@@ -386,22 +423,11 @@ pub struct Repo {
     pub kept_deps: Vec<Option<crate::deps::FileDeps>>,
     pub reused: usize,
     pub text_bytes: u64,
+    pub(crate) reuse: Option<crate::store::Reuse>,
     stale: Vec<(usize, SourceFile)>,
 }
 
 impl Repo {
-    pub fn make_filters(&mut self) {
-        self.files.par_iter_mut().for_each(|f| {
-            let made = match (f.idents.is_empty() && f.root.is_some(), f.loaded.get()) {
-                (true, Some(loaded)) => Some((ident_filter(&loaded.text), three_filter(&loaded.text))),
-                _ => None,
-            };
-            if let Some((idents, threes)) = made {
-                (f.idents, f.threes) = (idents, threes);
-            }
-        });
-    }
-
     pub fn warm(&self, from: usize, count: usize) -> usize {
         let end = (from + count).min(self.files.len());
         self.files[from..end].par_iter().filter(|f| f.root.is_some() && !f.has_text()).for_each(|f| {
@@ -532,6 +558,7 @@ impl Repo {
         file.stamp = (known.len(), changed.map_or(0, |since| since.as_nanos() as u64));
         self.total_lines += file.line_count();
         self.files.insert(index, file);
+        self.reuse = None;
         if !self.kept_deps.is_empty() {
             self.kept_deps.insert(index, None);
         }
@@ -564,6 +591,7 @@ impl Repo {
         self.reindex_symbols();
         let old = self.files.remove(index);
         self.total_lines -= old.line_count();
+        self.reuse = None;
         if !self.kept_deps.is_empty() {
             self.kept_deps.remove(index);
         }
@@ -610,39 +638,78 @@ fn file_name(rel: &str) -> String {
 }
 
 pub fn normalise(raw: &str) -> (String, Vec<u32>, u32) {
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    spread(raw.strip_prefix('\u{feff}').unwrap_or(raw))
+}
+
+pub(crate) fn normalise_owned(mut raw: String) -> (String, Vec<u32>, u32) {
+    if raw.starts_with('\u{feff}') {
+        raw.drain(..'\u{feff}'.len_utf8());
+    }
+    match plain_lines(&raw) {
+        Some((starts, max_cols)) => finish(raw, starts, max_cols),
+        None => spread(&raw),
+    }
+}
+
+fn plain_lines(raw: &str) -> Option<(Vec<u32>, u32)> {
+    let bytes = raw.as_bytes();
+    let mut starts = Vec::with_capacity(bytes.iter().filter(|&&b| b == b'\n').count() + 1);
+    starts.push(0);
+    let (mut col, mut max_cols) = (0usize, 0usize);
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\n' => {
+                max_cols = max_cols.max(col);
+                col = 0;
+                starts.push(i as u32 + 1);
+            }
+            b'\r' | b'\t' => return None,
+            _ => col += (b & 0xc0 != 0x80) as usize,
+        }
+    }
+    Some((starts, max_cols.max(col) as u32))
+}
+
+fn spread(raw: &str) -> (String, Vec<u32>, u32) {
     let mut text = String::with_capacity(raw.len());
     let mut starts = vec![0u32];
-    let mut col = 0usize;
-    let mut max_cols = 0usize;
-    for ch in raw.chars() {
-        match ch {
-            '\r' => {}
-            '\n' => {
+    let (mut col, mut max_cols, mut run) = (0usize, 0usize, 0usize);
+    for (i, &b) in raw.as_bytes().iter().enumerate() {
+        if !matches!(b, b'\n' | b'\r' | b'\t') {
+            col += (b & 0xc0 != 0x80) as usize;
+            continue;
+        }
+        text.push_str(&raw[run..i]);
+        run = i + 1;
+        match b {
+            b'\n' => {
                 max_cols = max_cols.max(col);
                 col = 0;
                 text.push('\n');
                 starts.push(text.len() as u32);
             }
-            '\t' => {
+            b'\t' => {
                 let spaces = TAB_WIDTH - (col % TAB_WIDTH);
-                for _ in 0..spaces {
-                    text.push(' ');
-                }
+                text.extend(std::iter::repeat_n(' ', spaces));
                 col += spaces;
             }
-            c => {
-                text.push(c);
-                col += 1;
-            }
+            _ => {}
         }
     }
-    max_cols = max_cols.max(col);
+    text.push_str(&raw[run..]);
+    finish(text, starts, max_cols.max(col) as u32)
+}
+
+fn finish(mut text: String, mut starts: Vec<u32>, max_cols: u32) -> (String, Vec<u32>, u32) {
     if starts.len() > 1 && *starts.last().unwrap() as usize == text.len() {
         starts.pop();
         text.pop();
     }
-    (text, starts, max_cols as u32)
+    (text, starts, max_cols)
+}
+
+fn into_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into_owned())
 }
 
 pub static LOAD_PROFILE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -653,11 +720,21 @@ fn lap(step: usize, since: &mut Instant) {
     *since = now;
 }
 
-fn read_sized(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
+fn read_bounded(path: &Path, size: u64, most: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut bytes = Vec::with_capacity(size as usize + 1);
-    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(size.min(most)).unwrap_or(0).saturating_add(1));
+    std::fs::File::open(path)?.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+pub(crate) fn filters_on_disk(path: &Path, size: u64, most: u64, lines: usize) -> Option<Filters> {
+    let bytes = read_bounded(path, size, most).ok().filter(|bytes| bytes.len() as u64 <= most)?;
+    let (text, starts, _) = normalise_owned(into_text(bytes));
+    (starts.len() == lines).then(|| filters(&text))
+}
+
+fn too_large(rel_path: String, size: u64) -> SourceFile {
+    SourceFile::placeholder(rel_path, format!("too large ({} KB)", size / 1024))
 }
 
 fn binary_note(size: Option<u64>) -> String {
@@ -684,25 +761,31 @@ fn load_file(path: &Path, rel_path: String, size: Option<u64>, opts: &ScanOption
         Err(e) => return SourceFile::placeholder(rel_path, format!("unreadable: {e}")),
     };
     if size > opts.max_file_bytes {
-        return SourceFile::placeholder(rel_path, format!("too large ({} KB)", size / 1024));
+        return too_large(rel_path, size);
     }
     lap(0, &mut t);
-    let bytes = match read_sized(path, size) {
+    let bytes = match read_bounded(path, size, opts.max_file_bytes) {
         Ok(b) => b,
         Err(e) => return SourceFile::placeholder(rel_path, format!("unreadable: {e}")),
     };
+    if bytes.len() as u64 > opts.max_file_bytes {
+        return too_large(rel_path, size.max(bytes.len() as u64));
+    }
     lap(1, &mut t);
     if bytes[..bytes.len().min(8000)].contains(&0) {
         return SourceFile::placeholder(rel_path, binary_note(Some(size)));
     }
-    let file = build_file(rel_path, &String::from_utf8_lossy(&bytes), opts);
-    lap(3, &mut t);
-    file
+    let lines = normalise_owned(into_text(bytes));
+    build_lines(rel_path, lines, opts, &mut t)
 }
 
 pub(crate) fn build_file(rel_path: String, raw: &str, opts: &ScanOptions) -> SourceFile {
     let mut t = Instant::now();
-    let (mut text, mut line_starts, max_cols) = normalise(raw);
+    build_lines(rel_path, normalise(raw), opts, &mut t)
+}
+
+fn build_lines(rel_path: String, lines: (String, Vec<u32>, u32), opts: &ScanOptions, t: &mut Instant) -> SourceFile {
+    let (mut text, mut line_starts, max_cols) = lines;
     let mut note = None;
     if line_starts.len() > opts.max_lines {
         note = Some(format!("truncated at {} of {} lines", opts.max_lines, line_starts.len()));
@@ -710,7 +793,7 @@ pub(crate) fn build_file(rel_path: String, raw: &str, opts: &ScanOptions) -> Sou
         text.truncate(cut);
         line_starts.truncate(opts.max_lines);
     }
-    lap(2, &mut t);
+    lap(2, t);
     let lang = Lang::from_path(&rel_path);
     let analysis = syntax::analyze(&text, &line_starts, lang, crate::symbols::Dialect::from_path(&rel_path));
     text.shrink_to_fit();
@@ -719,6 +802,7 @@ pub(crate) fn build_file(rel_path: String, raw: &str, opts: &ScanOptions) -> Sou
     file.keep_names(&text);
     file.lines = line_starts.len() as u32;
     file.loaded = OnceLock::from(Loaded::new(text, line_starts));
+    lap(3, t);
     file
 }
 
@@ -813,7 +897,27 @@ impl Drop for Visitor<'_> {
     }
 }
 
+fn open_workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(1)
+}
+
+pub fn in_open_pool<R: Send>(job: impl FnOnce() -> R + Send) -> R {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(open_workers());
+        workers.thread_name(|i| format!("open {i}")).build().ok()
+    });
+    match pool {
+        Some(pool) => pool.install(job),
+        None => job(),
+    }
+}
+
 pub fn scan(root: &Path, opts: &ScanOptions, progress: Option<Arc<ScanProgress>>) -> Repo {
+    in_open_pool(|| scan_here(root, opts, progress))
+}
+
+fn scan_here(root: &Path, opts: &ScanOptions, progress: Option<Arc<ScanProgress>>) -> Repo {
     let started = Instant::now();
     let root = clean_path(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
     let name = root
@@ -821,8 +925,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: Option<Arc<ScanProgress>>
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.to_string_lossy().into_owned());
 
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(1);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).thread_name(|i| format!("scan {i}")).build();
+    let workers = open_workers();
 
     let skip = opts.skip_dirs.clone();
     let walker = ignore::WalkBuilder::new(&root)
@@ -860,40 +963,35 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: Option<Arc<ScanProgress>>
     let t_load = Instant::now();
     let dir: Arc<Path> = Arc::from(root.as_path());
     let kept = opts.cache.as_deref().filter(|_| opts.reuse).and_then(|file| crate::store::Kept::read(file, opts));
-    let same_files =
-        kept.as_ref().is_some_and(|k| k.same_files(paths.len(), paths.iter().map(|found| found.1.as_str())));
-    let hits = AtomicUsize::new(0);
-    let load = || -> Vec<(SourceFile, Option<crate::deps::FileDeps>)> {
-        paths
-            .par_iter()
-            .map(|(path, rel, size, changed)| {
-                let stamp = size.zip(*changed);
-                let had = kept.as_ref().zip(stamp).and_then(|(kept, stamp)| kept.file(rel, stamp, &dir));
-                let hit = had.is_some();
-                hits.fetch_add(hit as usize, Ordering::Relaxed);
-                let loaded = had.unwrap_or_else(|| {
+    let (files, found): (Vec<SourceFile>, Vec<crate::store::Found>) = paths
+        .par_iter()
+        .map(|(path, rel, size, changed)| {
+            let stamp = size.zip(*changed);
+            let slot = kept.as_ref().and_then(|kept| kept.find(rel));
+            let had =
+                kept.as_ref().zip(slot.zip(stamp)).and_then(|(kept, (slot, stamp))| kept.file(slot, stamp, rel, &dir));
+            let (file, deps) = match had {
+                Some((file, deps)) => (file, Some(deps)),
+                None => {
                     let mut f = load_file(path, rel.clone(), *size, opts);
                     if f.note.as_ref().is_none_or(|note| note.starts_with("truncated")) {
                         f.root = Some(dir.clone());
                     }
                     f.stamp = stamp.unwrap_or_default();
-                    (f, crate::deps::FileDeps::default())
-                });
-                if let Some(p) = &progress {
-                    p.loaded.fetch_add(1, Ordering::Relaxed);
+                    (f, None)
                 }
-                (loaded.0, (hit && same_files).then_some(loaded.1))
-            })
-            .collect()
+            };
+            if let Some(p) = &progress {
+                p.loaded.fetch_add(1, Ordering::Relaxed);
+            }
+            (file, (deps, slot))
+        })
+        .unzip();
+    let reused = found.iter().filter(|(deps, _)| deps.is_some()).count();
+    let (kept_deps, reuse) = match kept {
+        Some(kept) => crate::store::settle(kept, &files, found),
+        None => (Vec::new(), None),
     };
-    let (files, kept_deps): (Vec<SourceFile>, Vec<Option<crate::deps::FileDeps>>) = match &pool {
-        Ok(pool) => pool.install(load),
-        Err(_) => load(),
-    }
-    .into_iter()
-    .unzip();
-    drop(kept);
-    let reused = hits.load(Ordering::Relaxed);
     let text_bytes = files.iter().filter(|f| f.root.is_some()).map(|f| f.stamp.0).sum();
 
     let load_ms = t_load.elapsed().as_millis();
@@ -938,6 +1036,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: Option<Arc<ScanProgress>>
         kept_deps,
         reused,
         text_bytes,
+        reuse,
         stale: Vec::new(),
     }
 }
@@ -952,6 +1051,71 @@ mod tests {
         assert_eq!(t, "a   b\nxy");
         assert_eq!(starts, vec![0, 6]);
         assert_eq!(cols, 5);
+    }
+
+    #[test]
+    fn the_quick_way_and_the_long_way_give_the_same_lines() {
+        let samples = [
+            "",
+            "\n",
+            "one line",
+            "two\nlines\n",
+            "\u{feff}fn main() {}\n",
+            "naïve ñandú → 日本語\nsecond\n\n",
+            "a\tb\r\nxy\n",
+            "\t\tindent\n  \tmixed\r\n",
+            "\r\r\n",
+            "last line without end\nend",
+        ];
+        for raw in samples {
+            let long = normalise(raw);
+            assert_eq!(normalise_owned(raw.to_string()), long, "{raw:?}");
+            let plain = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+            if !plain.contains(['\r', '\t']) {
+                assert_eq!(long.0, plain.strip_suffix('\n').unwrap_or(plain));
+                assert_eq!(long.2 as usize, plain.lines().map(|line| line.chars().count()).max().unwrap_or(0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_grew_past_the_limit_is_too_large_even_if_its_size_said_otherwise() {
+        let folder = std::env::temp_dir().join(format!("code-canvas-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("big.rs");
+        std::fs::write(&path, "x".repeat(101)).unwrap();
+        assert_eq!(read_bounded(&path, 10, 100).unwrap().len(), 101, "one byte past the limit and no more");
+        assert_eq!(read_bounded(&path, 10, 1000).unwrap().len(), 101);
+        let opts = ScanOptions { max_file_bytes: 100, ..Default::default() };
+        let file = load_file(&path, "big.rs".to_string(), Some(50), &opts);
+        assert!(file.note.as_deref().is_some_and(|note| note.starts_with("too large")), "{:?}", file.note);
+        let opts = ScanOptions { max_file_bytes: 101, ..Default::default() };
+        assert!(load_file(&path, "big.rs".to_string(), Some(50), &opts).note.is_none());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_folded_filter_still_finds_every_word_and_triple_and_stays_small() {
+        let text: String = (0..4000).map(|i| format!("fn item_{i}(value: u32) -> u32 {{ value * {i} }}\n")).collect();
+        let (idents, threes) = filters(&text);
+        assert!(idents.len().is_power_of_two() && threes.len().is_power_of_two());
+        assert!((idents.len() + threes.len()) * 8 <= text.len() / 8, "{} and {} words", idents.len(), threes.len());
+        let mut file = SourceFile::placeholder("a.rs".to_string(), String::new());
+        (file.idents, file.threes) = (idents, threes);
+        for i in (0..4000).step_by(7) {
+            assert!(file.may_contain(&format!("item_{i}")));
+            assert!(file.may_hold(format!("fn item_{i}(value").as_bytes()));
+        }
+        let missing = (0..200).filter(|i| !file.may_contain(&format!("absent_{i}_name"))).count();
+        assert!(missing > 150, "only {missing} of 200 absent names were ruled out");
+        let small = filters("fn a() {}\n");
+        assert_eq!((small.0.len(), small.1.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_symbol_takes_24_bytes() {
+        assert_eq!(std::mem::size_of::<crate::symbols::Symbol>(), 24);
     }
 
     #[test]

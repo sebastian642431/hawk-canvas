@@ -366,28 +366,83 @@ pub struct FileDeps {
     pub edges: Vec<(u32, u32, DepKind)>,
     pub unresolved: u32,
     pub external: u32,
+    pub asked: Vec<u32>,
+}
+
+thread_local! {
+    static ASKED: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn key_hash(tag: u8, key: &str) -> u32 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in std::iter::once(&tag).chain(key.as_bytes()) {
+        hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash ^ (hash >> 32)) as u32
+}
+
+fn asked(tag: u8, key: &str) {
+    ASKED.with(|asked| {
+        if let Some(keys) = asked.borrow_mut().as_mut() {
+            keys.push(key_hash(tag, key));
+        }
+    });
+}
+
+pub fn path_keys(rel_path: &str, keys: &mut Vec<u32>) {
+    keys.push(key_hash(b'p', rel_path));
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if scanner_for(name) == Some(Scanner::Java) {
+        java_keys(rel_path, |key| keys.push(key_hash(b'j', key)));
+    }
+}
+
+fn java_keys<'a>(rel_path: &'a str, mut each: impl FnMut(&'a str)) {
+    let stem = &rel_path[..rel_path.rfind('.').unwrap_or(rel_path.len())];
+    let mut end = stem.len();
+    for _ in 0..JAVA_SEGMENTS {
+        let start = stem[..end].rfind('/').map(|p| p + 1).unwrap_or(0);
+        each(&stem[start..]);
+        if start == 0 {
+            break;
+        }
+        end = start - 1;
+    }
 }
 
 pub fn analyze(repo: &Repo) -> Deps {
-    analyze_keeping(repo).0
+    analyze_with(repo, Vec::new(), false).0
 }
 
-pub fn analyze_keeping(repo: &Repo) -> (Deps, Vec<FileDeps>) {
+pub fn analyze_keeping(repo: &mut Repo) -> (Deps, Vec<FileDeps>) {
+    let kept = std::mem::take(&mut repo.kept_deps);
+    analyze_with(repo, kept, true)
+}
+
+fn analyze_with(repo: &Repo, mut kept: Vec<Option<FileDeps>>, record: bool) -> (Deps, Vec<FileDeps>) {
     let started = Instant::now();
     let ix = Index::build(&repo.files);
+    kept.resize_with(repo.files.len(), || None);
     let per_file: Vec<FileDeps> = repo
         .files
         .par_iter()
+        .zip(kept.par_iter_mut())
         .enumerate()
-        .map_init(Scratch::default, |s, (fi, f)| {
-            if let Some(Some(known)) = repo.kept_deps.get(fi) {
-                return known.clone();
+        .map_init(Scratch::default, |s, (fi, (f, known))| {
+            if let Some(known) = known.take() {
+                return known;
             }
             s.edges.clear();
             (s.unresolved, s.external) = (0, 0);
+            if record {
+                ASKED.with(|asked| *asked.borrow_mut() = Some(Vec::new()));
+            }
             scan_file(&ix, fi as u32, f, s);
+            let mut asked = ASKED.with(|asked| asked.borrow_mut().take()).unwrap_or_default();
+            asked.sort_unstable();
+            asked.dedup();
             let edges = s.edges.iter().map(|e| (e.to, e.line, e.kind)).collect();
-            FileDeps { edges, unresolved: s.unresolved, external: s.external }
+            FileDeps { edges, unresolved: s.unresolved, external: s.external, asked }
         })
         .collect();
     let mut edges = Vec::with_capacity(per_file.iter().map(|p| p.edges.len()).sum());
@@ -428,21 +483,15 @@ impl<'r> Index<'r> {
             if scanner_for(&f.name) != Some(Scanner::Java) {
                 continue;
             }
-            let stem = &f.rel_path[..f.rel_path.rfind('.').unwrap_or(f.rel_path.len())];
-            let mut end = stem.len();
-            for _ in 0..JAVA_SEGMENTS {
-                let start = stem[..end].rfind('/').map(|p| p + 1).unwrap_or(0);
-                java.entry(&stem[start..]).and_modify(|v| *v = AMBIGUOUS).or_insert(i as u32);
-                if start == 0 {
-                    break;
-                }
-                end = start - 1;
-            }
+            java_keys(&f.rel_path, |key| {
+                java.entry(key).and_modify(|v| *v = AMBIGUOUS).or_insert(i as u32);
+            });
         }
         Index { files, by_path: None, java }
     }
 
     fn find(&self, path: &str) -> Option<u32> {
+        asked(b'p', path);
         match &self.by_path {
             Some(by_path) => by_path.get(path).copied(),
             None => {
@@ -1286,6 +1335,7 @@ fn find_java(ix: &Index, path: &str, buf: &mut String) -> Option<u32> {
         };
         buf.clear();
         buf.extend(key.chars().map(|c| if c == '.' { '/' } else { c }));
+        asked(b'j', buf);
         match ix.java.get(buf.as_str()) {
             Some(&i) if i != AMBIGUOUS => return Some(i),
             _ => {}
