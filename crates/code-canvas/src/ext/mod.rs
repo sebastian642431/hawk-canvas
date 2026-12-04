@@ -764,7 +764,7 @@ pub struct Extensions {
 pub fn path_key(path: &str) -> String {
     let unified = path.replace('\\', "/");
     if cfg!(windows) {
-        unified.to_lowercase()
+        unified.to_ascii_lowercase()
     } else {
         unified
     }
@@ -2288,7 +2288,10 @@ impl Extensions {
         let prefix = folder_prefix(root);
         let len = prefix.len();
         let under = move |key: &String, path: &String| key.starts_with(&prefix) && path.len() == key.len();
-        self.diagnostics.iter().filter(move |(key, d)| under(key, &d.path)).map(move |(_, d)| (&d.path[len..], d))
+        self.diagnostics
+            .iter()
+            .filter(move |(key, d)| under(key, &d.path))
+            .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
     }
 
     pub fn decorations_under<'a>(&'a self, root: &Path) -> impl Iterator<Item = (&'a str, &'a FileDecorations)> + 'a {
@@ -2299,7 +2302,7 @@ impl Extensions {
             .iter()
             .chain(self.own_decorations.iter())
             .filter(move |(key, d)| under(key, &d.path))
-            .map(move |(_, d)| (&d.path[len..], d))
+            .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
     }
 
     pub fn set_own_decorations(&mut self, path: &str, key: &str, items: Vec<Decoration>) {
@@ -2406,6 +2409,23 @@ mod tests {
 
         ext.on_message(&json!({ "type": "diagnostics", "path": "C:\\Work\\App\\src\\a.ts", "items": [] }), &mut events);
         assert_eq!(ext.totals_under(Path::new(root)), (0, 0));
+    }
+
+    #[test]
+    fn a_folder_with_a_letter_that_changes_length_when_lowercased_is_still_found() {
+        let mut ext = Extensions::new(std::env::temp_dir().join("code-canvas-test-ext-none"), Waker::new(|| {}));
+        let mut events = Vec::new();
+        let message = json!({
+            "type": "diagnostics",
+            "path": "C:/Work/İstanbul/src/a.ts",
+            "items": [{ "line": 1, "col": 0, "endLine": 1, "endCol": 1, "severity": 0, "message": "boom", "source": "x", "code": "" }]
+        });
+        ext.on_message(&message, &mut events);
+        assert_eq!(path_key("C:/İ").len(), "C:/İ".len());
+        let found: Vec<_> = ext.diagnostics_under(Path::new("C:/Work/İstanbul")).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "src/a.ts");
+        assert_eq!(ext.diagnostics_under(Path::new("C:/Work")).count(), 1);
     }
 
     #[test]

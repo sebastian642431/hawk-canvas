@@ -3991,3 +3991,35 @@ Configuration carries no comments either; what they said:
   250 ms are all sent to the extension host; saving or discarding a file removes
   only its own entry.
 - Script keys `outdent` and `select-all` exist for QA scenarios.
+
+## Security and panic hardening (W1-D)
+
+- `update::open_page` accepts only `http(s)://`, `mailto:` or an existing path (made
+  absolute first) and opens it with `ShellExecuteW` on Windows (no `cmd`, so `&` and `|`
+  in a name do nothing); elsewhere `open` / `xdg-open` get the target as one argument.
+- The updater refuses an install unless the SHA-256 of the download equals the release
+  asset's `digest` field, or else the content of `hawk-canvas.exe.sha256` published next
+  to it. The hash uses `ring` (already a dependency). A release with neither is not
+  installed, so the release workflow must keep publishing that file.
+- A project `.npmrc` never expands `${VAR}` (a value with it counts as unset) and is read
+  only when the folder is trusted; the user `.npmrc` keeps both.
+- `crates_index_path` and `registries::url` return `None` for a crate name that is not
+  ASCII; the hint is then "not found".
+- `git::not_ignored` feeds `check-ignore` from a writer thread; `blobs` skips names with
+  a line break and stops at a short answer; the `--show-prefix` answer loses only its
+  line break, not spaces.
+- `ext::path_key` lowercases ASCII only, so a key has the byte length of its path; the
+  `*_under` lists use `get(len..)` and skip an entry that does not slice.
+- Agent hooks: each running app writes `<pid> <token>` into `agents/<port>`; the hook
+  command reads the files, skips those whose pid is gone, and puts the token in every
+  datagram; the listener drops datagrams without its token and keeps at most 256 unread
+  events (`QUEUED`, reset when the app drains them). The port file is removed when
+  `Agents` is dropped or closed. Port files from builds before this carry no pid and are
+  deleted at start.
+- `canvas-core` `build.rs` hashes `src/store.rs` into `store::FORMAT`, so changing the
+  store code rebuilds every cache once, without a manual bump. The store checks
+  `at + len` with `checked_add`, and a record is refused (the file is read again) when a
+  parent, trait or implemented-symbol index is out of range or an edge points past the
+  file count.
+- `Repo::reload_file` sets `root` only for text files and `stamp` from the file's
+  metadata, as the scan does.

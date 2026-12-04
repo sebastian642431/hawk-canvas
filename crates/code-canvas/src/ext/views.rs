@@ -287,7 +287,7 @@ impl Extensions {
             .lenses
             .iter()
             .filter(move |(key, l)| show && key.starts_with(&prefix) && l.path.len() == key.len())
-            .map(move |(_, l)| (&l.path[len..], l))
+            .filter_map(move |(_, l)| Some((l.path.get(len..)?, l)))
     }
 
     /// The lenses of a line of a file (0-based), in the order they are drawn.
