@@ -40,6 +40,7 @@ impl App {
         let Some(page) = self.pages.iter().find(|p| p.id == page_id) else { return };
         let Some(r) = page.ready() else { return };
         let root = page.root.clone();
+        let trusted = self.trust.decided(&root, page.shared.is_some()) == Some(true);
         for gone in self.manifests.keys().filter(|path| path.starts_with(&root)).cloned().collect::<Vec<_>>() {
             self.manifests.remove(&gone);
             self.ext.set_own_decorations(&gone.to_string_lossy(), "versions", Vec::new());
@@ -55,7 +56,7 @@ impl App {
             let path = root.join(&f.rel_path);
             if f.name == "package.json" {
                 let dir = path.parent().map_or_else(|| root.clone(), Path::to_path_buf);
-                let config = npm.entry(dir.clone()).or_insert_with(|| NpmConfig::read(&dir, &root));
+                let config = npm.entry(dir.clone()).or_insert_with(|| NpmConfig::read(&dir, &root, trusted));
                 for d in &mut found {
                     d.source = config.source(&d.name);
                 }

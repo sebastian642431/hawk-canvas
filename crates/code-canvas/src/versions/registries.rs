@@ -49,14 +49,17 @@ fn get(url: &str, auth: Option<&Secret>, accept: &str) -> Result<String, Failure
     }
 }
 
-pub fn crates_index_path(name: &str) -> String {
-    let name = name.to_lowercase();
-    match name.len() {
+pub fn crates_index_path(name: &str) -> Option<String> {
+    if !name.is_ascii() || name.is_empty() {
+        return None;
+    }
+    let name = name.to_ascii_lowercase();
+    Some(match name.len() {
         1 => format!("1/{name}"),
         2 => format!("2/{name}"),
         3 => format!("3/{}/{name}", &name[..1]),
         _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
-    }
+    })
 }
 
 pub fn python_name(name: &str) -> String {
@@ -86,16 +89,16 @@ pub fn go_path(module: &str) -> String {
     out
 }
 
-pub fn url(registry: Registry, base: Option<&str>, name: &str) -> String {
-    match registry {
+pub fn url(registry: Registry, base: Option<&str>, name: &str) -> Option<String> {
+    Some(match registry {
         Registry::Npm => format!("{}{}", base.unwrap_or(NPM), name.replace('/', "%2f")),
-        Registry::Crates => format!("https://index.crates.io/{}", crates_index_path(name)),
+        Registry::Crates => format!("https://index.crates.io/{}", crates_index_path(name)?),
         Registry::PyPI => format!("https://pypi.org/pypi/{}/json", python_name(name)),
         Registry::NuGet => format!("https://api.nuget.org/v3-flatcontainer/{}/index.json", name.to_lowercase()),
         Registry::Go => format!("https://proxy.golang.org/{}/@v/list", go_path(name)),
         Registry::Packagist => format!("https://repo.packagist.org/p2/{}.json", name.to_lowercase()),
         Registry::Pub => format!("https://pub.dev/api/packages/{name}"),
-    }
+    })
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -168,7 +171,7 @@ const JSON: &str = "application/json";
 const NPM_SHORT: &str = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
 
 pub fn fetch(registry: Registry, base: Option<&str>, name: &str, auth: Option<&Secret>) -> Heard {
-    let address = url(registry, base, name);
+    let Some(address) = url(registry, base, name) else { return Heard::NotFound };
     let accept = if registry == Registry::Npm { NPM_SHORT } else { JSON };
     let body = match get(&address, auth, accept) {
         Ok(body) => body,
@@ -218,15 +221,16 @@ mod tests {
 
     #[test]
     fn addresses() {
+        let url = |registry, base, name| super::url(registry, base, name).unwrap();
         assert_eq!(url(Registry::Npm, None, "@types/node"), "https://registry.npmjs.org/@types%2fnode");
         assert_eq!(
             url(Registry::Npm, Some("https://npm.pkg.github.com/"), "@latin-securities/widgets"),
             "https://npm.pkg.github.com/@latin-securities%2fwidgets"
         );
         assert_eq!(url(Registry::Crates, None, "Serde"), "https://index.crates.io/se/rd/serde");
-        assert_eq!(crates_index_path("a"), "1/a");
-        assert_eq!(crates_index_path("io"), "2/io");
-        assert_eq!(crates_index_path("syn"), "3/s/syn");
+        assert_eq!(crates_index_path("a").as_deref(), Some("1/a"));
+        assert_eq!(crates_index_path("io").as_deref(), Some("2/io"));
+        assert_eq!(crates_index_path("syn").as_deref(), Some("3/s/syn"));
         assert_eq!(url(Registry::PyPI, None, "Typing_Extensions"), "https://pypi.org/pypi/typing-extensions/json");
         assert_eq!(
             url(Registry::NuGet, None, "Newtonsoft.Json"),
@@ -241,6 +245,16 @@ mod tests {
             "https://repo.packagist.org/p2/monolog/monolog.json"
         );
         assert_eq!(url(Registry::Pub, None, "http"), "https://pub.dev/api/packages/http");
+    }
+
+    #[test]
+    fn a_crate_name_that_is_not_ascii_has_no_index_path() {
+        assert_eq!(crates_index_path("café"), None);
+        assert_eq!(crates_index_path("ä"), None);
+        assert_eq!(crates_index_path("äb"), None);
+        assert_eq!(crates_index_path(""), None);
+        assert_eq!(super::url(Registry::Crates, None, "café"), None);
+        assert_eq!(fetch(Registry::Crates, None, "café", None), Heard::NotFound);
     }
 
     #[test]

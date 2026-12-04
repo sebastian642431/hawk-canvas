@@ -252,7 +252,7 @@ impl App {
             log::info!("the command for commit messages from GitHub is not used");
             return;
         }
-        if let Err(why) = std::fs::write(crate::session::data_dir().join("commit.json"), text) {
+        if let Err(why) = crate::files::write_atomic(&crate::session::data_dir().join("commit.json"), text.as_bytes()) {
             log::warn!("commit.json from GitHub could not be written: {why}");
         }
         self.ui.commit_ai = crate::commit_ai::load();

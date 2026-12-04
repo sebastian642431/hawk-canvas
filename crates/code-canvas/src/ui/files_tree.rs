@@ -184,7 +184,7 @@ pub(super) fn drag_step(
         if let Some(target) = st.tree.target_at(p, active) {
             paint_target(&painter, target.light, true);
         }
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
     st.tree.scroll = 0.0;
     if st.tree.drag.is_none() {
@@ -247,7 +247,11 @@ pub(super) fn drag_step(
             tree.scroll = ((EDGE - below) * 0.45).clamp(1.0, 18.0);
         }
     }
-    ctx.request_repaint();
+    if tree.scroll != 0.0 {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
     let Some(p) = pos else { return };
     let ok = !matches!(state, Some(Err(_)));
     if let Some(t) = &target {

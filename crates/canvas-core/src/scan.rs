@@ -503,8 +503,16 @@ impl Repo {
 
     pub fn reload_file(&mut self, index: usize, opts: &ScanOptions) {
         let rel = self.files[index].rel_path.clone();
-        let mut file = load_file(&self.root.join(&rel), rel, None, opts);
-        file.root = Some(Arc::from(self.root.as_path()));
+        let path = self.root.join(&rel);
+        let known = std::fs::metadata(&path).ok();
+        let mut file = load_file(&path, rel, known.as_ref().map(|m| m.len()), opts);
+        if file.note.as_ref().is_none_or(|note| note.starts_with("truncated")) {
+            file.root = Some(Arc::from(self.root.as_path()));
+        }
+        if let Some(known) = known {
+            let changed = known.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+            file.stamp = (known.len(), changed.map_or(0, |since| since.as_nanos() as u64));
+        }
         self.set_file(index, file);
         self.reindex_symbols();
     }

@@ -432,6 +432,14 @@ impl Notice {
     fn is_question(&self) -> bool {
         self.reply_to.is_some() || self.own.is_some()
     }
+
+    fn lifetime(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(match (&self.own, self.reply_to) {
+            (Some(_), _) => 3600,
+            (None, Some(_)) => 300,
+            (None, None) => 9,
+        })
+    }
 }
 
 pub enum NodeStatus {
@@ -636,7 +644,7 @@ enum Job {
 }
 
 enum Pending {
-    Format(PathBuf, bool),
+    Format(PathBuf, bool, u64),
     Command(String),
     Webview(String),
     Hover(PathBuf, u32, u32),
@@ -754,6 +762,7 @@ pub struct Extensions {
     open: Vec<PathBuf>,
     focused: Option<PathBuf>,
     pending: HashMap<u64, Pending>,
+    revisions: HashMap<PathBuf, u64>,
     next_request: u64,
     jobs_tx: Sender<Job>,
     jobs_rx: Receiver<Job>,
@@ -763,7 +772,7 @@ pub struct Extensions {
 pub fn path_key(path: &str) -> String {
     let unified = path.replace('\\', "/");
     if cfg!(windows) {
-        unified.to_lowercase()
+        unified.to_ascii_lowercase()
     } else {
         unified
     }
@@ -1145,6 +1154,7 @@ impl Extensions {
             open: Vec::new(),
             focused: None,
             pending: HashMap::new(),
+            revisions: HashMap::new(),
             next_request: 1,
             jobs_tx,
             jobs_rx,
@@ -1173,6 +1183,10 @@ impl Extensions {
 
     pub fn is_installed(&self, id: &str) -> bool {
         self.installed.iter().any(|e| e.id == id)
+    }
+
+    pub fn next_notice_change(&self) -> Option<Instant> {
+        self.notices.iter().map(|n| n.at + n.lifetime()).min()
     }
 
     pub fn notice(&mut self, level: Level, source: &str, text: impl Into<String>) {
@@ -1385,8 +1399,10 @@ impl Extensions {
 
     fn save_offered(&self) {
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ =
-            std::fs::write(self.dir.join("defaults.json"), serde_json::to_string(&self.offered).unwrap_or_default());
+        let _ = crate::files::write_atomic(
+            &self.dir.join("defaults.json"),
+            serde_json::to_string(&self.offered).unwrap_or_default().as_bytes(),
+        );
     }
 
     pub fn install(&mut self, namespace: &str, name: &str) {
@@ -1430,7 +1446,10 @@ impl Extensions {
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let list: Vec<&String> = self.disabled.iter().collect();
-        let _ = std::fs::write(self.dir.join("disabled.json"), serde_json::to_string(&list).unwrap_or_default());
+        let _ = crate::files::write_atomic(
+            &self.dir.join("disabled.json"),
+            serde_json::to_string(&list).unwrap_or_default().as_bytes(),
+        );
         self.restart_host();
     }
 
@@ -1581,8 +1600,17 @@ impl Extensions {
         if !self.open.iter().any(|p| p == path) {
             self.open.push(path.to_path_buf());
         }
+        self.bump_revision(path);
         self.send(json!({ "type": "edit", "path": path, "text": text }));
         self.lenses_edited(path);
+    }
+
+    fn bump_revision(&mut self, path: &Path) {
+        *self.revisions.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
+
+    fn revision(&self, path: &Path) -> u64 {
+        self.revisions.get(path).copied().unwrap_or(0)
     }
 
     pub fn file_changed(&mut self, path: &Path) {
@@ -1608,7 +1636,7 @@ impl Extensions {
         self.focused = Some(path.to_path_buf());
         let id = self.next_request;
         self.next_request += 1;
-        self.pending.insert(id, Pending::Format(path.to_path_buf(), false));
+        self.pending.insert(id, Pending::Format(path.to_path_buf(), false, self.revision(path)));
         self.send(json!({ "type": "request", "id": id, "method": "format", "params": { "path": path } }));
     }
 
@@ -1618,7 +1646,7 @@ impl Extensions {
         }
         let id = self.next_request;
         self.next_request += 1;
-        self.pending.insert(id, Pending::Format(path.to_path_buf(), true));
+        self.pending.insert(id, Pending::Format(path.to_path_buf(), true, self.revision(path)));
         self.send(
             json!({ "type": "request", "id": id, "method": "format", "params": { "path": path, "onSave": true } }),
         );
@@ -1899,14 +1927,7 @@ impl Extensions {
         let before = self.notices.len();
         let expired: Vec<usize> = (0..self.notices.len())
             .rev()
-            .filter(|&i| {
-                self.notices[i].at.elapsed().as_secs_f32()
-                    > match (&self.notices[i].own, self.notices[i].reply_to) {
-                        (Some(_), _) => 3600.0,
-                        (None, Some(_)) => 300.0,
-                        (None, None) => 9.0,
-                    }
-            })
+            .filter(|&i| self.notices[i].at.elapsed() > self.notices[i].lifetime())
             .collect();
         for i in expired {
             self.answer_notice(i, None);
@@ -2142,8 +2163,8 @@ impl Extensions {
             "openExternal" => self.log_line(&format!("[host] link not opened: {}", s("url"))),
             "reply" => {
                 let id = m.get("id").and_then(Value::as_u64).unwrap_or(0);
-                let (path, quiet) = match self.pending.remove(&id) {
-                    Some(Pending::Format(path, quiet)) => (path, quiet),
+                let (path, quiet, asked_at) = match self.pending.remove(&id) {
+                    Some(Pending::Format(path, quiet, at)) => (path, quiet, at),
                     Some(Pending::View(asked)) => {
                         self.on_view_reply(id, asked, m);
                         return;
@@ -2234,6 +2255,18 @@ impl Extensions {
                     self.notice(Level::Warn, "Format", format!("{name}: {error}"));
                     return;
                 }
+                if self.revision(&path) != asked_at
+                    || m.get("result").and_then(|r| r.get("stale")).and_then(Value::as_bool) == Some(true)
+                {
+                    if !quiet {
+                        self.notice(
+                            Level::Info,
+                            "Format",
+                            format!("{name} changed while it was being formatted; nothing was written"),
+                        );
+                    }
+                    return;
+                }
                 if quiet {
                     let result = m.get("result").cloned().unwrap_or(Value::Null);
                     if let (Some(true), Some(text)) =
@@ -2265,7 +2298,10 @@ impl Extensions {
         let prefix = folder_prefix(root);
         let len = prefix.len();
         let under = move |key: &String, path: &String| key.starts_with(&prefix) && path.len() == key.len();
-        self.diagnostics.iter().filter(move |(key, d)| under(key, &d.path)).map(move |(_, d)| (&d.path[len..], d))
+        self.diagnostics
+            .iter()
+            .filter(move |(key, d)| under(key, &d.path))
+            .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
     }
 
     pub fn decorations_under<'a>(&'a self, root: &Path) -> impl Iterator<Item = (&'a str, &'a FileDecorations)> + 'a {
@@ -2276,7 +2312,7 @@ impl Extensions {
             .iter()
             .chain(self.own_decorations.iter())
             .filter(move |(key, d)| under(key, &d.path))
-            .map(move |(_, d)| (&d.path[len..], d))
+            .filter_map(move |(_, d)| Some((d.path.get(len..)?, d)))
     }
 
     pub fn set_own_decorations(&mut self, path: &str, key: &str, items: Vec<Decoration>) {
@@ -2383,6 +2419,23 @@ mod tests {
 
         ext.on_message(&json!({ "type": "diagnostics", "path": "C:\\Work\\App\\src\\a.ts", "items": [] }), &mut events);
         assert_eq!(ext.totals_under(Path::new(root)), (0, 0));
+    }
+
+    #[test]
+    fn a_folder_with_a_letter_that_changes_length_when_lowercased_is_still_found() {
+        let mut ext = Extensions::new(std::env::temp_dir().join("code-canvas-test-ext-none"), Waker::new(|| {}));
+        let mut events = Vec::new();
+        let message = json!({
+            "type": "diagnostics",
+            "path": "C:/Work/İstanbul/src/a.ts",
+            "items": [{ "line": 1, "col": 0, "endLine": 1, "endCol": 1, "severity": 0, "message": "boom", "source": "x", "code": "" }]
+        });
+        ext.on_message(&message, &mut events);
+        assert_eq!(path_key("C:/İ").len(), "C:/İ".len());
+        let found: Vec<_> = ext.diagnostics_under(Path::new("C:/Work/İstanbul")).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "src/a.ts");
+        assert_eq!(ext.diagnostics_under(Path::new("C:/Work")).count(), 1);
     }
 
     #[test]
@@ -2803,7 +2856,9 @@ mod tests {
             if std::os::windows::fs::symlink_dir(target, link).is_ok() {
                 return true;
             }
+            use std::os::windows::process::CommandExt;
             let made = std::process::Command::new("cmd")
+                .creation_flags(0x0800_0000)
                 .args(["/c", "mklink", "/J"])
                 .arg(link)
                 .arg(target)

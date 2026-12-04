@@ -302,7 +302,6 @@ impl TextLayer {
         ui_labels: &[Label],
         strip: Option<&CodeStrip>,
     ) {
-        self.frame += 1;
         let frame = self.frame;
         self.viewport.update(queue, Resolution { width: resolution[0], height: resolution[1] });
 
@@ -462,8 +461,8 @@ impl TextLayer {
     }
 
     pub(crate) fn end_frame(&mut self) {
-        self.atlas.trim();
-        if self.frame.is_multiple_of(60) {
+        if finish_text_frame(&mut self.frame) {
+            self.atlas.trim();
             let frame = self.frame;
             self.chunks.retain(|_, c| frame - c.last_used < EVICT_AFTER);
             self.numbers.retain(|_, c| frame - c.last_used < EVICT_AFTER);
@@ -488,5 +487,30 @@ impl TextLayer {
 
     pub fn cached_chunks(&self) -> usize {
         self.chunks.len()
+    }
+}
+
+fn finish_text_frame(frame: &mut u64) -> bool {
+    *frame += 1;
+    frame.is_multiple_of(60)
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn panes_share_one_age_and_maintenance_runs_every_sixty_frames() {
+        let mut frame = 0;
+        for ended in 1..=360 {
+            let pane_a = frame;
+            let pane_b = frame;
+            assert_eq!(pane_a, pane_b);
+            assert_eq!(finish_text_frame(&mut frame), ended % 60 == 0);
+            assert_eq!(frame, ended);
+            assert_eq!(frame - pane_a, 1);
+            assert_eq!(frame - pane_b, 1);
+            assert_eq!(frame < EVICT_AFTER, ended < 300);
+        }
     }
 }

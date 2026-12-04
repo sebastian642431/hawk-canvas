@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub enum Step {
     Wait(u64),
     Fit,
+    Frames,
     Locate,
     Goto(String),
     Select(String),
@@ -114,6 +115,7 @@ fn parse_step(text: &str) -> Option<Step> {
     Some(match cmd {
         "wait" => Step::Wait(arg.parse().ok()?),
         "fit" => Step::Fit,
+        "frames" => Step::Frames,
         "locate" => Step::Locate,
         "goto" => Step::Goto(arg.into()),
         "select" => Step::Select(arg.into()),

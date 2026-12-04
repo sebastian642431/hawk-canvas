@@ -515,6 +515,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "opens a Windows Terminal window when run without a console; run it by hand with --ignored"]
     fn what_the_host_starts_ends_with_it_even_once_it_left() {
         use std::os::windows::process::CommandExt;
         let dir = std::env::temp_dir().join(format!("code-canvas-test-job-{}", std::process::id()));

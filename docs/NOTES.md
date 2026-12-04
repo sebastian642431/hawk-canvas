@@ -3968,3 +3968,129 @@ Configuration carries no comments either; what they said:
   itself could escape, because portable-pty cannot spawn suspended.
 - QA: console/flood-stays-responsive.scn prints 200 MB; there is no frame-time step in the runner, so it proves the
   end arrives and the marks show the app drawn meanwhile.
+
+## Editor data-loss fixes (W1-G)
+
+- Tab with a selection over several lines indents every touched line by one step
+  (a tab in files that use tabs, else the smallest space indent of the file);
+  Shift+Tab (`Editor::outdent`) removes up to one step, also with no selection.
+  The selection keeps its direction and columns above 0 move with the text.
+  The whole step is one `Change`, so one undo. A selection inside one line still
+  replaces the text, as before.
+- Every `Change` keeps the line-end flags (CRLF or LF) of the lines it removed
+  and inserted; undo and redo put them back, so a mixed or CRLF file comes back
+  byte for byte and `dirty` is not cleared by a text that differs only in ends.
+- `Editor::edit_before` (extra edits of a completion) now also applies edits on
+  the caret line and below it; the caret and anchor move only when the edit ends
+  at or before them. An edit that would cut through the caret is refused.
+- A formatter result is dropped when the extension host's copy of the file
+  changed while it was being formatted (`doc.version` in host.js) or when the
+  app sent an edit of the file after the request (`Extensions::revisions`).
+  An edit typed in the last 250 ms and not yet sent is not covered.
+- `App::unsent_edit` is a map path -> time, so edits to several files within
+  250 ms are all sent to the extension host; saving or discarding a file removes
+  only its own entry.
+- Script keys `outdent` and `select-all` exist for QA scenarios.
+
+## Security and panic hardening (W1-D)
+
+- `update::open_page` accepts only `http(s)://`, `mailto:` or an existing path (made
+  absolute first) and opens it with `ShellExecuteW` on Windows (no `cmd`, so `&` and `|`
+  in a name do nothing); elsewhere `open` / `xdg-open` get the target as one argument.
+- The updater refuses an install unless the SHA-256 of the download equals the release
+  asset's `digest` field, or else the content of `hawk-canvas.exe.sha256` published next
+  to it. The hash uses `ring` (already a dependency). A release with neither is not
+  installed, so the release workflow must keep publishing that file.
+- A project `.npmrc` never expands `${VAR}` (a value with it counts as unset) and is read
+  only when the folder is trusted; the user `.npmrc` keeps both.
+- `crates_index_path` and `registries::url` return `None` for a crate name that is not
+  ASCII; the hint is then "not found".
+- `git::not_ignored` feeds `check-ignore` from a writer thread; `blobs` skips names with
+  a line break and stops at a short answer; the `--show-prefix` answer loses only its
+  line break, not spaces.
+- `ext::path_key` lowercases ASCII only, so a key has the byte length of its path; the
+  `*_under` lists use `get(len..)` and skip an entry that does not slice.
+- Agent hooks: each running app writes `<pid> <token>` into `agents/<port>`; the hook
+  command reads the files, skips those whose pid is gone, and puts the token in every
+  datagram; the listener drops datagrams without its token and keeps at most 256 unread
+  events (`QUEUED`, reset when the app drains them). The port file is removed when
+  `Agents` is dropped or closed. Port files from builds before this carry no pid and are
+  deleted at start.
+- `canvas-core` `build.rs` hashes `src/store.rs` into `store::FORMAT`, so changing the
+  store code rebuilds every cache once, without a manual bump. The store checks
+  `at + len` with `checked_add`, and a record is refused (the file is read again) when a
+  parent, trait or implemented-symbol index is out of range or an edge points past the
+  file count.
+- `Repo::reload_file` sets `root` only for text files and `stamp` from the file's
+  metadata, as the scan does.
+
+## Watcher and atomic writes (W1-C)
+
+- The watcher settles each path on its own: a path is reported once it has been quiet for 350 ms, or at the latest 2 s after its first event, so a file written all the time (a log) is reported every 2 s and never holds back the others. `busy()` is true only while some path still waits.
+- The notify callback wakes the UI once per `poll` (an `AtomicBool` that `poll` clears), not once per event. Temporary files of `files::write_atomic` (`.<name>.hawk-tmp-<pid>-<n>`) are not queued.
+- At most 20,000 paths wait; more set an overflow flag. The released batch then also lists every watched folder in `git`, and the 20,000 kept paths exceed `ONE_BY_ONE`, so `on_disk_changes` takes its existing rescan route.
+- `files::write_atomic(path, bytes)` resolves symlinks, writes a temporary file beside the target, `sync_all`, renames over it, and refuses a read-only target. `Watcher::write` and the settings writers (prefs, trust, sync, commit_ai, agents faces, account picture, ext defaults/disabled, commit.json) use it.
+- Not changed: `agents.rs` already renames a temporary file for its own config, and the port-marker file written empty at agents.rs:486.
+
+## Idle and redraw loop
+
+- The app draws only when something asked for a frame. Loading pages, background work and
+  scripts do not redraw at the display rate: `about_to_wait` ticks every 100 ms while one of
+  them runs and redraws on a tick only when the scan counters moved, background work is
+  active, or a script runs. `redraw` no longer asks for another frame because a page is
+  loading.
+- Notices no longer keep the loop busy. `Extensions::next_notice_change` gives the instant
+  the first one expires and `about_to_wait` waits until then.
+- The agent pulse in `ui.rs` steps at 10 Hz and asks for a repaint every 100 ms.
+- `redraw` acquires the surface texture before building egui. `Timeout` retries after
+  16 ms, `Occluded` sets `App::occluded` and waits for `Occluded(false)`, `Focused(true)` or
+  `Resized`. Nothing is built for a frame that cannot be shown.
+- An OS file drag over the files list and a drag inside it poll the cursor every 33 ms
+  (every frame only while the list auto-scrolls); winit sends no cursor events during an OS
+  drag, so some polling is needed.
+- Background work (`poll_background` busy) still redraws at 10 Hz while it runs; it does not
+  report which of its parts changed what is shown.
+- The script step `frames` logs how many frames were drawn since the last one;
+  canvas/idle-no-frames.scn uses it.
+
+
+## W1-F: bounded frame work (implementation handoff)
+
+Confirmed cl-render#3/#14/#16 and cx-render#1/#3/#4 against this worktree.
+No cargo command, build, test execution, app launch, benchmark, or commit was performed.
+Direct rustfmt and git diff --check were used; runtime and performance remain unverified.
+
+- Overlay pruning rejects sub-pixel rectangles and subtrees too small for any label.
+  The plan's universal 46 * scale width assumption is false: file titles use width > 30
+  and FILE_LABEL_H * zoom >= 9; file status text has a separate height/fit test.
+  Pruning therefore preserves those cases rather than hiding valid titles/status text.
+- Selection processing intersects source-line selections with Node::visible_lines,
+  preserving source endpoint columns and the existing cell clipping.
+- Dynamic geometry traversal terminates at the output budget rather than visiting later
+  siblings. A chunk is the generation unit: the final chunk may temporarily exceed the
+  budget before truncation. Uploaded output never exceeds MAX_DYNAMIC_INSTANCES.
+- Text cache age advances in end_frame; atlas trim runs with the 60-frame eviction pass.
+  The unit test checks the CPU clock/cadence; actual two-pane GPU prepare calls still
+  require verification.
+- Explorer filtering caches lowercase paths and shared result indices in egui UI state.
+  Page identity and the existing tree_dirty signal invalidate the cache. File insertion,
+  removal, full reload, and relayout already set that signal. This is conservative:
+  opening/rebuilding the tree can rebuild the cache even without a file-list change.
+  Same-page unchanged redraws do not enumerate files or copy the result vector.
+- Scene-level sub-pixel instance culling is still outstanding: SceneGpu::prepare and
+  cull_ranges have no zoom input. Passing zoom requires the caller in canvas-render/src/lib.rs,
+  which is outside the assigned edit scope; approval was requested but not received.
+  update_bench changes are also outside the listed editable files and were not made.
+
+Verifier: run workspace fmt/clippy/tests, canvas/search/edit QA (especially split panes,
+30-46 px file titles, wrapped selection, and file add/remove/rename with a filter active),
+and compare update_bench plus whole-repository zoom-out frame costs before/after.
+Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
+culling only after coordinating the extra caller/culling regions with the owner.
+
+## Test helpers spawn console programs without a window
+Every console program a test starts (git in the git.rs test repos, cmd mklink in the
+extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
+run from an agent or an IDE, so a child without the flag gets a brand-new console, which
+Windows hands to Windows Terminal: each spawn opened an empty terminal window on the
+user's screen. Production spawns of console programs already set the flag.

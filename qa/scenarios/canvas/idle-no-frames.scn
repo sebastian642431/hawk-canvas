@@ -1,0 +1,13 @@
+title: An open repo that has finished loading draws almost no frames while nothing happens
+folders: git-changes
+limit: 60
+forbid-log: WARN.*script
+expect-log: frames: [0-4] since the last frames step
+
+wait 3000
+fit
+wait 1500
+frames
+wait 3000
+frames
+quit

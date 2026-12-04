@@ -1,6 +1,7 @@
 use std::io::Read;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -47,9 +48,61 @@ fn ports_dir() -> PathBuf {
     crate::session::data_dir().join(PORTS)
 }
 
-fn listening() -> Vec<u16> {
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+const MOST_QUEUED: usize = 256;
+
+struct Listener {
+    port: u16,
+    pid: Option<u32>,
+    token: String,
+}
+
+fn parse_listener(port: u16, text: &str) -> Listener {
+    let mut parts = text.split_whitespace();
+    let pid = parts.next().and_then(|pid| pid.parse().ok());
+    Listener { port, pid, token: parts.next().unwrap_or_default().to_string() }
+}
+
+fn listeners() -> Vec<Listener> {
     let Ok(files) = std::fs::read_dir(ports_dir()) else { return Vec::new() };
-    files.flatten().filter_map(|file| file.file_name().to_str()?.parse::<u16>().ok()).take(16).collect()
+    let named = files.flatten().filter_map(|file| {
+        let port = file.file_name().to_str()?.parse::<u16>().ok()?;
+        Some((port, std::fs::read_to_string(file.path()).unwrap_or_default()))
+    });
+    named.take(16).map(|(port, text)| parse_listener(port, &text)).collect()
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let known = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            !known || code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        !Path::new("/proc").exists() || Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+fn listening() -> Vec<Listener> {
+    listeners().into_iter().filter(|l| l.pid.is_some_and(process_alive) && !l.token.is_empty()).collect()
+}
+
+fn new_token() -> String {
+    crate::share::wire::random::<16>().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn hook(source: &str) -> i32 {
@@ -58,22 +111,26 @@ pub fn hook(source: &str) -> i32 {
         return 0;
     }
     let Ok(event) = serde_json::from_str::<Value>(&said) else { return 0 };
-    let ports = listening();
-    if ports.is_empty() {
+    let listeners = listening();
+    if listeners.is_empty() {
         return 0;
     }
+    const TOKEN_ROOM: usize = 64;
     let mut packed = json!({ "source": source, "hook": shortened(&event, 0) }).to_string();
-    if packed.len() > LARGEST {
+    if packed.len() > LARGEST - TOKEN_ROOM {
         let mut small = event.clone();
         if let Some(fields) = small.get_mut("tool_input").and_then(Value::as_object_mut) {
             fields.retain(|_, value| value.as_str().is_none_or(|text| text.len() < 400));
         }
         packed = json!({ "source": source, "hook": shortened(&small, 0) }).to_string();
     }
-    if packed.len() <= LARGEST {
-        if let Ok(socket) = UdpSocket::bind(("127.0.0.1", 0)) {
-            for port in ports {
-                let _ = socket.send_to(packed.as_bytes(), ("127.0.0.1", port));
+    if packed.len() <= LARGEST - TOKEN_ROOM {
+        let socket = UdpSocket::bind(("127.0.0.1", 0));
+        if let (Ok(socket), Ok(Value::Object(packed))) = (socket, serde_json::from_str(&packed)) {
+            for listener in listeners {
+                let mut message = packed.clone();
+                message.insert("token".to_string(), Value::String(listener.token.clone()));
+                let _ = socket.send_to(Value::Object(message).to_string().as_bytes(), ("127.0.0.1", listener.port));
             }
         }
     }
@@ -469,12 +526,20 @@ fn brief(text: &str, most: usize) -> String {
     }
 }
 
+impl Drop for Agents {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl Agents {
     pub fn listen() -> Agents {
         let _ = std::fs::remove_file(crate::session::data_dir().join("agents.port"));
-        for port in listening() {
-            if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-                let _ = std::fs::remove_file(ports_dir().join(port.to_string()));
+        for listener in listeners() {
+            let gone =
+                !listener.pid.is_some_and(process_alive) || UdpSocket::bind(("127.0.0.1", listener.port)).is_ok();
+            if gone {
+                let _ = std::fs::remove_file(ports_dir().join(listener.port.to_string()));
             }
         }
         let socket = UdpSocket::bind(("127.0.0.1", 0)).ok();
@@ -483,12 +548,21 @@ impl Agents {
         match port {
             Some(port) => {
                 let _ = std::fs::create_dir_all(ports_dir());
-                let _ = std::fs::write(ports_dir().join(port.to_string()), "");
+                let token = new_token();
+                let _ = std::fs::write(ports_dir().join(port.to_string()), format!("{} {token}", std::process::id()));
                 let tx = tell.clone();
                 std::thread::spawn(move || {
                     let (Some(socket), mut bytes) = (socket, vec![0u8; 65_536]) else { return };
                     while let Ok((length, _)) = socket.recv_from(&mut bytes) {
-                        let Ok(event) = serde_json::from_slice::<Value>(&bytes[..length]) else { continue };
+                        let Ok(mut event) = serde_json::from_slice::<Value>(&bytes[..length]) else { continue };
+                        let sent = event.as_object_mut().and_then(|fields| fields.remove("token"));
+                        if sent.as_ref().and_then(Value::as_str) != Some(token.as_str()) {
+                            continue;
+                        }
+                        if QUEUED.load(Ordering::Relaxed) >= MOST_QUEUED {
+                            continue;
+                        }
+                        QUEUED.fetch_add(1, Ordering::Relaxed);
                         if tx.send(event).is_err() {
                             return;
                         }
@@ -575,7 +649,9 @@ impl Agents {
             return;
         }
         let file = crate::session::data_dir().join("faces.json");
-        if let Err(why) = std::fs::write(&file, serde_json::to_string(&self.faces).unwrap_or_default()) {
+        if let Err(why) =
+            crate::files::write_atomic(&file, serde_json::to_string(&self.faces).unwrap_or_default().as_bytes())
+        {
             log::warn!("the faces of the assistants could not be kept: {why}");
         }
     }
@@ -630,6 +706,7 @@ impl Agents {
 
     pub fn poll(&mut self) -> bool {
         let heard: Vec<Value> = self.heard.as_ref().map(|heard| heard.try_iter().collect()).unwrap_or_default();
+        QUEUED.store(0, Ordering::Relaxed);
         let before = self.list.len();
         let mut changed = !heard.is_empty();
         for event in heard {
@@ -861,6 +938,20 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_file_gives_its_pid_and_token_and_an_old_one_has_neither() {
+        let found = parse_listener(
+            4000,
+            "123 abcdef
+",
+        );
+        assert_eq!((found.port, found.pid, found.token.as_str()), (4000, Some(123), "abcdef"));
+        let old = parse_listener(4001, "");
+        assert_eq!((old.pid, old.token.as_str()), (None, ""));
+        let odd = parse_listener(4002, "not-a-pid tok");
+        assert_eq!((odd.pid, odd.token.as_str()), (None, "tok"));
+    }
 
     #[test]
     fn an_assistant_is_named_by_words_not_by_markup() {

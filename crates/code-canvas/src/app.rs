@@ -239,6 +239,10 @@ pub struct App {
     stats: FrameStats,
     bench: Option<Bench>,
     next_repaint: Option<Instant>,
+    occluded: bool,
+    frames_drawn: u32,
+    last_tick: Instant,
+    progress_seen: u64,
     churn: crate::churn::Churn,
     /// Files whose changes are skipped for the session (`ext::path_key` of the whole path).
     unfollowed: HashMap<String, (PathBuf, String)>,
@@ -250,7 +254,7 @@ pub struct App {
     last_save: Instant,
     ext: Extensions,
     symbols_stale: Option<Instant>,
-    unsent_edit: Option<(PathBuf, Instant)>,
+    unsent_edit: HashMap<PathBuf, Instant>,
     typed: Option<Instant>,
     heads: HashMap<PathBuf, Option<String>>,
     heads_read: Option<Instant>,
@@ -405,6 +409,10 @@ impl App {
             stats: FrameStats::default(),
             bench: Bench::from_env(),
             next_repaint: None,
+            occluded: false,
+            frames_drawn: 0,
+            last_tick: Instant::now(),
+            progress_seen: 0,
             churn: Default::default(),
             unfollowed: HashMap::new(),
             script: Script::from_env(),
@@ -416,7 +424,7 @@ impl App {
             ext,
             symbols_stale: None,
             grammars: Default::default(),
-            unsent_edit: None,
+            unsent_edit: HashMap::new(),
             typed: None,
             heads: HashMap::new(),
             heads_read: None,
@@ -1416,7 +1424,7 @@ impl App {
                             self.completion = None;
                         }
                         self.symbols_stale = Some(Instant::now());
-                        self.unsent_edit = Some((root.join(&rel), Instant::now()));
+                        self.unsent_edit.insert(root.join(&rel), Instant::now());
                         if count > 0 && self.merged_in.insert((page.id, rel.clone())) {
                             let text = format!(
                                 "{rel} was changed by another program while it has changes not saved here: what it wrote is in the text now, with yours, and the file is still not saved."
@@ -1904,7 +1912,8 @@ impl App {
             page.want_head(&file.rel);
             page.preview_unsaved();
             let now = Instant::now();
-            (self.symbols_stale, self.unsent_edit, self.typed) = (Some(now), Some((path, now)), Some(now));
+            (self.symbols_stale, self.typed) = (Some(now), Some(now));
+            self.unsent_edit.insert(path, now);
         }
         if written {
             self.pages[index].refresh_git();
@@ -2029,7 +2038,7 @@ impl App {
             self.versions_due.push(id);
         }
         self.symbols_stale = Some(Instant::now());
-        self.unsent_edit = Some((page.root.join(&rel), Instant::now()));
+        self.unsent_edit.insert(page.root.join(&rel), Instant::now());
         self.typed = Some(Instant::now());
         self.offer_checker(&rel);
         if self.ui.find.as_ref().is_some_and(|find| find.mode == ui::FindIn::File) {
@@ -2330,6 +2339,7 @@ impl App {
             return false;
         }
         editor.mark_saved();
+        self.unsent_edit.remove(&path);
         self.changed_under.remove(&(page.id, rel.to_string()));
         self.merged_in.remove(&(page.id, rel.to_string()));
         log::info!("saved {}", path.display());
@@ -2377,7 +2387,6 @@ impl App {
             self.ask_overwrite(index, &rel);
         }
         if saved {
-            self.unsent_edit = None;
             self.symbols_stale = None;
         }
         self.request_redraw();
@@ -2446,7 +2455,9 @@ impl App {
         }
         if !dropped.is_empty() {
             page.preview_unsaved();
-            self.unsent_edit = None;
+            for rel in &dropped {
+                self.unsent_edit.remove(&page.root.join(rel));
+            }
         }
     }
 
@@ -2728,7 +2739,11 @@ impl App {
                 changed = true;
             }
             Key::Named(NamedKey::Tab) if !cmd => {
-                editor.tab();
+                if shift {
+                    editor.outdent();
+                } else {
+                    editor.tab();
+                }
                 changed = true;
             }
             Key::Named(NamedKey::ArrowLeft) if cmd => editor.word(false, shift),
@@ -4594,6 +4609,7 @@ impl App {
         match step {
             Step::Wait(_) => {}
             Step::Fit => self.apply(Action::Fit),
+            Step::Frames => log::info!("frames: {} since the last frames step", std::mem::take(&mut self.frames_drawn)),
             Step::Locate => self.apply(Action::FrameSelection),
             Step::Goto(path) => self.apply(Action::FlyToPath(path)),
             Step::Search(text) => {
@@ -4789,6 +4805,8 @@ impl App {
                             "backspace" => e.backspace(),
                             "delete" => e.delete(),
                             "tab" => e.tab(),
+                            "outdent" => e.outdent(),
+                            "select-all" => e.select_all(),
                             "left" => e.left(false),
                             "right" => e.right(false),
                             "up" => e.vertical_in(-1, false, rows),
@@ -5471,8 +5489,9 @@ impl App {
         busy |= self.symbols_stale.is_some();
         busy |= self.poll_github();
         busy |= self.poll_copies();
-        if self.unsent_edit.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(250)) {
-            if let Some((path, _)) = self.unsent_edit.take() {
+        let due = take_due_edits(&mut self.unsent_edit, Duration::from_millis(250));
+        if !due.is_empty() {
+            for path in due {
                 let text =
                     self.locate_file(&path).and_then(|(i, rel)| self.pages[i].editors.get(&rel).map(|e| e.text()));
                 if let Some(text) = text {
@@ -5484,7 +5503,7 @@ impl App {
                 self.refresh_preview();
             }
         }
-        busy |= self.unsent_edit.is_some();
+        busy |= !self.unsent_edit.is_empty();
         if self.typed.is_some_and(|at| at.elapsed() > Duration::from_millis(700)) {
             self.typed = None;
             if self.ui.prefs.autosave {
@@ -5710,7 +5729,6 @@ impl App {
             break;
         }
         busy |= self.follow_now();
-        busy |= !self.ext.notices.is_empty();
         if changed {
             self.request_redraw();
         }
@@ -6034,6 +6052,44 @@ impl App {
                 log::debug!("configuring the surface took {ms:.1} ms");
             }
         }
+        let t_acquire = Instant::now();
+        let acquired = g.surface.get_current_texture();
+        let acquire_ms = t_acquire.elapsed().as_secs_f32() * 1000.0;
+        if acquire_ms > 40.0 {
+            log::debug!("acquiring the frame took {acquire_ms:.1} ms");
+        }
+        let frame = match acquired {
+            wgpu::CurrentSurfaceTexture::Success(f) => f,
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                self.next_repaint = Some(Instant::now() + Duration::from_millis(16));
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.occluded = true;
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                g.surface.configure(&g.device, &g.config);
+                g.window.request_redraw();
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                match g.instance.create_surface(g.window.clone()) {
+                    Ok(surface) => g.surface = surface,
+                    Err(e) => log::error!("recreate surface: {e}"),
+                }
+                g.surface.configure(&g.device, &g.config);
+                g.window.request_redraw();
+                return;
+            }
+            _ => {
+                log::error!("surface validation error");
+                return;
+            }
+        };
+        self.occluded = false;
+        self.frames_drawn += 1;
         let s = self.scale();
         let vp = self.viewport();
 
@@ -6328,7 +6384,6 @@ impl App {
         let chip_labels: Vec<Label> = canvas_overlay.chip_labels.iter().map(|l| l.as_label()).collect();
 
         let build_ms = now.elapsed().as_secs_f32() * 1000.0;
-        let any_loading = self.pages.iter().any(|p| p.is_loading());
         let g = self.gfx.as_mut().unwrap();
         let textures = std::mem::take(&mut full.textures_delta);
         for (id, deltas) in &textures.set {
@@ -6341,40 +6396,6 @@ impl App {
             let mut done = textures;
             done.clear();
         }
-        let t_acquire = Instant::now();
-        let acquired = g.surface.get_current_texture();
-        let acquire_ms = t_acquire.elapsed().as_secs_f32() * 1000.0;
-        if acquire_ms > 40.0 {
-            log::debug!("acquiring the frame took {acquire_ms:.1} ms");
-        }
-        let frame = match acquired {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            skipped => {
-                for id in &unused_textures {
-                    g.egui_renderer.free_texture(id);
-                }
-                match skipped {
-                    wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                        g.window.request_redraw();
-                    }
-                    wgpu::CurrentSurfaceTexture::Outdated => {
-                        g.surface.configure(&g.device, &g.config);
-                        g.window.request_redraw();
-                    }
-                    wgpu::CurrentSurfaceTexture::Lost => {
-                        match g.instance.create_surface(g.window.clone()) {
-                            Ok(surface) => g.surface = surface,
-                            Err(e) => log::error!("recreate surface: {e}"),
-                        }
-                        g.surface.configure(&g.device, &g.config);
-                        g.window.request_redraw();
-                    }
-                    _ => log::error!("surface validation error"),
-                }
-                return;
-            }
-        };
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let side_by_side = shown.len() > 1;
@@ -6524,7 +6545,7 @@ impl App {
         let st = &self.stats;
         let stats_changed = (prev.lod, prev.code_instances, prev.frame_instances, prev.draw_calls)
             != (st.lod, st.code_instances, st.frame_instances, st.draw_calls);
-        if again || animating || st.text_pending || any_loading || stats_changed {
+        if again || animating || st.text_pending || stats_changed {
             g.window.request_redraw();
         }
         self.ask_grammars();
@@ -6723,7 +6744,12 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => self.exit_requested = true,
+            WindowEvent::Occluded(false) | WindowEvent::Focused(true) => {
+                self.occluded = false;
+                self.request_redraw();
+            }
             WindowEvent::Resized(size) => {
+                self.occluded = false;
                 if let Some(g) = self.gfx.as_mut().filter(|_| can_show(size)) {
                     g.config.width = size.width;
                     g.config.height = size.height;
@@ -6929,19 +6955,32 @@ impl ApplicationHandler for App {
         }
         let working = self.poll_background();
         let scripting = self.run_script();
-        let loading = self.pages.iter().any(|p| p.is_loading()) || working || scripting;
-        let tick = now + Duration::from_millis(100);
-        let wake = match (loading, self.next_repaint) {
-            (true, t) => Some(t.map_or(tick, |t| t.min(tick))),
-            (false, t) => t,
-        };
+        let loading = self.pages.iter().any(|p| p.is_loading());
+        let progressing = loading || working || scripting;
+        let tick_every = Duration::from_millis(100);
+        let shown = self.gfx.as_ref().is_some_and(|g| {
+            g.window.is_minimized() != Some(true) && can_show(g.window.inner_size()) && !self.occluded
+        });
+        let tick = (progressing && shown).then(|| self.last_tick + tick_every);
+        let notice = self.ext.next_notice_change();
+        let wake = [self.next_repaint, tick, notice].into_iter().flatten().min();
         let look_again = self.own_build.is_some().then(|| self.build_checked + Duration::from_secs(5));
         let churn_again = self.churn.is_busy().then(|| now + Duration::from_secs(5));
         let wake = [wake, look_again, churn_again].into_iter().flatten().min();
-        let shown =
-            self.gfx.as_ref().is_some_and(|g| g.window.is_minimized() != Some(true) && can_show(g.window.inner_size()));
-        if loading && shown {
-            self.request_redraw();
+        if progressing && shown && now >= self.last_tick + tick_every {
+            self.last_tick = now;
+            let seen = self.pages.iter().fold(0u64, |acc, p| match &p.state {
+                PageState::Loading { progress, .. } => acc
+                    .wrapping_mul(31)
+                    .wrapping_add(progress.discovered.load(std::sync::atomic::Ordering::Relaxed) as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(progress.loaded.load(std::sync::atomic::Ordering::Relaxed) as u64),
+                _ => acc,
+            });
+            if seen != self.progress_seen || working || scripting {
+                self.progress_seen = seen;
+                self.request_redraw();
+            }
         }
         event_loop.set_control_flow(match wake {
             Some(t) => ControlFlow::WaitUntil(t),
@@ -7041,5 +7080,38 @@ mod tests {
         assert!(!typed_in_order("tx", "title"));
         assert!(!typed_in_order("titles", "title"));
         assert!(word_char('_') && word_char('ñ') && !word_char('.'));
+    }
+}
+
+fn take_due_edits(pending: &mut HashMap<PathBuf, Instant>, wait: Duration) -> Vec<PathBuf> {
+    let due: Vec<PathBuf> = pending.iter().filter(|(_, t)| t.elapsed() > wait).map(|(p, _)| p.clone()).collect();
+    for path in &due {
+        pending.remove(path);
+    }
+    due
+}
+
+#[cfg(test)]
+mod unsent_edit_tests {
+    use super::*;
+
+    #[test]
+    fn two_files_edited_close_together_are_both_sent() {
+        let mut pending = HashMap::new();
+        pending.insert(PathBuf::from("a.rs"), Instant::now());
+        pending.insert(PathBuf::from("b.rs"), Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+        let mut due = take_due_edits(&mut pending, Duration::from_millis(10));
+        due.sort();
+        assert_eq!(due, vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_file_not_yet_due_stays_pending() {
+        let mut pending = HashMap::new();
+        pending.insert(PathBuf::from("a.rs"), Instant::now());
+        assert!(take_due_edits(&mut pending, Duration::from_secs(60)).is_empty());
+        assert_eq!(pending.len(), 1);
     }
 }

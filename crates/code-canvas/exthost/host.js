@@ -2562,7 +2562,9 @@ const requests = {
     const wanted = String(cfg.get('defaultFormatter') || '').toLowerCase();
     const chosen = candidates.find((p) => p.extension === wanted) || candidates[0];
     const options = { tabSize: cfg.get('tabSize', 4), insertSpaces: cfg.get('insertSpaces', true) };
+    const version = doc.version;
     const edits = await scope.run(chosen.extension, () => chosen.provider.provideDocumentFormattingEdits(doc, options, noToken));
+    if (doc.version !== version) return { changed: false, stale: true, extension: chosen.extension };
     if (!edits || edits.length === 0) return { changed: false, extension: chosen.extension };
     const text = applyEdits(doc, edits);
     return { changed: text !== doc.getText(), text, extension: chosen.extension };

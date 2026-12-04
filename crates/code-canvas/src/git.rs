@@ -247,7 +247,8 @@ fn blobs(root: &Path, named: &[String]) -> Vec<Option<Vec<u8>>> {
     let mut c = command(root);
     c.args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let Ok(mut child) = c.spawn() else { return blobs };
-    let asked: String = named.iter().map(|name| format!("{name}\n")).collect();
+    let kept: Vec<usize> = (0..named.len()).filter(|i| !named[*i].contains(['\n', '\r'])).collect();
+    let asked: String = kept.iter().map(|i| format!("{}\n", named[*i])).collect();
     let stdin = child.stdin.take();
     let writer = std::thread::spawn(move || {
         if let Some(mut stdin) = stdin {
@@ -261,12 +262,13 @@ fn blobs(root: &Path, named: &[String]) -> Vec<Option<Vec<u8>>> {
     let _ = writer.join();
     let _ = child.wait();
     let mut at = 0;
-    for blob in blobs.iter_mut() {
-        let Some(end) = bytes[at..].iter().position(|b| *b == b'\n') else { break };
+    for index in kept {
+        let blob = &mut blobs[index];
+        let Some(end) = bytes.get(at..).and_then(|rest| rest.iter().position(|b| *b == b'\n')) else { break };
         let header = String::from_utf8_lossy(&bytes[at..at + end]).into_owned();
         at += end + 1;
         let Some(size) = header.rsplit(' ').next().and_then(|size| size.parse::<usize>().ok()) else { continue };
-        if at + size > bytes.len() {
+        if at.checked_add(size).is_none_or(|end| end > bytes.len()) {
             break;
         }
         if header.contains(" blob ") {
@@ -1214,7 +1216,7 @@ fn discard(root: &Path, only: Option<&str>) -> Result<String, String> {
     let status = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=no", "--", only.unwrap_or(".")]);
     let status = status.map(text).ok_or("git could not say what changed here.")?;
     let prefix = git(root, &["rev-parse", "--show-prefix"]).map(text).unwrap_or_default();
-    let changes = parse_status(&status, prefix.trim()).changes;
+    let changes = parse_status(&status, prefix.trim_end_matches(['\r', '\n'])).changes;
     let mut listed = vec!["ls-tree", "-r", "-z", "--name-only", "HEAD"];
     listed.extend(only.iter().flat_map(|path| ["--", *path]));
     let committed = git(root, &listed).map(text).unwrap_or_default();
@@ -1373,7 +1375,8 @@ pub fn load(root: &Path) -> Option<GitState> {
         )
     });
     let status = status?;
-    let prefix = prefix.map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default();
+    let prefix =
+        prefix.map(|b| String::from_utf8_lossy(&b).trim_end_matches(['\r', '\n']).to_string()).unwrap_or_default();
     let mut state = parse_status(&String::from_utf8_lossy(&status), &prefix);
     state.prefix = prefix;
     let text = |diff: Option<Vec<u8>>| diff.map(|diff| String::from_utf8_lossy(&diff).into_owned()).unwrap_or_default();
@@ -1596,16 +1599,28 @@ fn apply_diffs(state: &mut GitState, staged: &str, unstaged: &str) {
 
 pub fn not_ignored(root: &Path, paths: Vec<String>) -> Vec<String> {
     use std::io::Write;
-    let mut c = command(root);
+    let mut c = Command::new("git");
+    c.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(root).args(["-c", "core.quotepath=off"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
     c.args(["check-ignore", "--stdin", "-z"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let Ok(mut child) = c.spawn() else { return paths };
-    if let Some(mut stdin) = child.stdin.take() {
-        for p in &paths {
-            let _ = stdin.write_all(p.as_bytes());
-            let _ = stdin.write_all(b"\0");
+    let stdin = child.stdin.take();
+    let asked = paths.clone();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            for p in &asked {
+                let _ = stdin.write_all(p.as_bytes());
+                let _ = stdin.write_all(b"\0");
+            }
         }
-    }
-    let Ok(out) = child.wait_with_output() else { return paths };
+    });
+    let out = child.wait_with_output();
+    let _ = writer.join();
+    let Ok(out) = out else { return paths };
     if !matches!(out.status.code(), Some(0) | Some(1)) {
         return paths;
     }
@@ -2071,6 +2086,61 @@ pub fn head_named(head: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git_in(dir: &Path) -> Command {
+        let mut c = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        c.arg("-C").arg(dir);
+        c
+    }
+
+    fn temp_repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("code-canvas-test-git-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let ok = git_in(&dir).args(args).output().map(|o| o.status.success());
+            assert_eq!(ok.ok(), Some(true), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        dir
+    }
+
+    #[test]
+    fn fifty_thousand_paths_do_not_stall_the_ignore_check() {
+        let dir = temp_repo("ignore");
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        let paths: Vec<String> = (0..50_000)
+            .map(|i| if i % 2 == 0 { format!("deep/folder/file-{i}.log") } else { format!("deep/folder/file-{i}.rs") })
+            .collect();
+        let kept = not_ignored(&dir, paths);
+        assert_eq!(kept.len(), 25_000);
+        assert!(kept.iter().all(|p| p.ends_with(".rs")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blob_listing_that_ends_exactly_at_the_data_does_not_panic() {
+        let dir = temp_repo("blobs");
+        std::fs::write(dir.join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "x"]] {
+            assert!(git_in(&dir).args(&args).output().unwrap().status.success());
+        }
+        let named = vec!["HEAD:a.txt".to_string(), "HEAD:nope.txt".to_string(), "HEAD:b.txt".to_string()];
+        let got = blobs(&dir, &named);
+        assert_eq!(got, vec![Some(b"alpha".to_vec()), None, Some(b"beta".to_vec())]);
+        let with_newline = vec!["HEAD:a\nHEAD:b.txt".to_string(), "HEAD:b.txt".to_string()];
+        let got = blobs(&dir, &with_newline);
+        assert_eq!(got, vec![None, Some(b"beta".to_vec())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ignored_folders_cover_what_is_inside_them_only() {

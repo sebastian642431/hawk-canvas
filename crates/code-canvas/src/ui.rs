@@ -3106,6 +3106,46 @@ fn workspace_drop(ctx: &egui::Context, st: &mut UiState, canvas: Rect) {
     ctx.request_repaint();
 }
 
+#[derive(Clone, Default)]
+struct ExplorerFilterCache {
+    page: Option<u32>,
+    paths: std::sync::Arc<Vec<String>>,
+    terms: Vec<String>,
+    matches: Option<std::sync::Arc<Vec<usize>>>,
+}
+
+impl ExplorerFilterCache {
+    fn update<'a, I: Iterator<Item = &'a str>>(
+        &mut self,
+        page: u32,
+        dirty: bool,
+        query: &str,
+        paths: impl FnOnce() -> I,
+    ) -> Option<std::sync::Arc<Vec<usize>>> {
+        let changed = dirty || self.page != Some(page);
+        if changed {
+            self.paths = std::sync::Arc::new(paths().map(str::to_lowercase).collect());
+            self.page = Some(page);
+        }
+        let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+        if changed || self.terms != terms {
+            self.matches = (!terms.is_empty()).then(|| {
+                std::sync::Arc::new(
+                    self.paths
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, path)| terms.iter().all(|term| path.contains(term.as_str())))
+                        .map(|(index, _)| index)
+                        .take(5000)
+                        .collect(),
+                )
+            });
+            self.terms = terms;
+        }
+        self.matches.clone()
+    }
+}
+
 fn explorer(ui: &mut egui::Ui, st: &mut UiState, page: Option<&mut Page>, actions: &mut Vec<Action>) {
     Frame::NONE.inner_margin(Margin { left: 12, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
         search_field(ui, &mut st.explorer_filter, "Filter by name, e.g. api types", icons::SEARCH);
@@ -3148,25 +3188,16 @@ fn explorer(ui: &mut egui::Ui, st: &mut UiState, page: Option<&mut Page>, action
         return;
     };
     r.tree_dirty |= opened;
+    let filter_dirty = r.tree_dirty;
     if r.tree_dirty {
         let ignored = page.git.as_ref().map_or(&[][..], |git| git.ignored.as_slice());
         r.tree = build_tree(&r.repo, &page.tree_open, &page.filter.hidden, ignored);
         r.tree_dirty = false;
     }
 
-    let terms: Vec<String> = st.explorer_filter.split_whitespace().map(|t| t.to_lowercase()).collect();
-    let matches: Option<Vec<usize>> = (!terms.is_empty()).then(|| {
-        r.repo
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                let path = f.rel_path.to_lowercase();
-                terms.iter().all(|t| path.contains(t.as_str()))
-            })
-            .map(|(i, _)| i)
-            .take(5000)
-            .collect()
+    let matches = ui.ctx().data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<ExplorerFilterCache>(egui::Id::unique("explorer-filter-cache"));
+        cache.update(page.id, filter_dirty, &st.explorer_filter, || r.repo.files.iter().map(|f| f.rel_path.as_str()))
     });
     let rows = matches.as_ref().map(|m| m.len()).unwrap_or(r.tree.len());
     let new_in = st.naming.as_ref().filter(|n| n.kind != NamingKind::Rename && matches.is_none()).and_then(|n| {
@@ -4898,7 +4929,7 @@ fn agent_trails(ctx: &egui::Context, painter: &egui::Painter, st: &UiState, canv
 fn agent_marks(ctx: &egui::Context, painter: &egui::Painter, st: &mut UiState, canvas: Rect) {
     load_faces(ctx, st);
     agent_trails(ctx, painter, st, canvas);
-    let beat = (ctx.input(|i| i.time) * 4.0).sin() as f32 * 0.5 + 0.5;
+    let beat = (((ctx.input(|i| i.time) * 10.0).floor() / 10.0) * 4.0).sin() as f32 * 0.5 + 0.5;
     let pointer = ctx
         .pointer_hover_pos()
         .filter(|at| canvas.contains(*at) && !st.floating.iter().any(|taken| taken.contains(*at)));
@@ -4934,7 +4965,7 @@ fn agent_marks(ctx: &egui::Context, painter: &egui::Painter, st: &mut UiState, c
         name_tag(painter, center + Vec2::new(-14.0, 18.0), &tag, tint);
     }
     if st.agent_marks.iter().any(|mark| mark.busy) {
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
@@ -6235,6 +6266,35 @@ fn tooltip(ctx: &egui::Context, canvas: Rect, info: &FrameInfo) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explorer_filter_reuses_results_and_invalidates_on_tree_changes() {
+        let mut cache = super::ExplorerFilterCache::default();
+        let paths = ["src/API.rs", "src/types.rs", "README.md"];
+        let first = cache.update(1, false, " SRC api ", || paths.into_iter()).unwrap();
+        assert_eq!(*first, vec![0]);
+        let same = cache
+            .update(1, false, "src API", || {
+                std::iter::from_fn(|| -> Option<&str> { panic!("unchanged files must not be enumerated") })
+            })
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+        let changed = cache.update(1, true, "src api", || ["src/types.rs", "src/API.rs"].into_iter()).unwrap();
+        assert_eq!(*changed, vec![1]);
+        assert!(cache.update(1, false, "  ", || paths.into_iter()).is_none());
+        let switched = cache.update(2, false, "readme", || paths.into_iter()).unwrap();
+        assert_eq!(*switched, vec![2]);
+        let missing = cache.update(2, false, "missing", || paths.into_iter()).unwrap();
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn explorer_filter_preserves_the_result_cap() {
+        let mut cache = super::ExplorerFilterCache::default();
+        let matches = cache.update(1, false, "file", || std::iter::repeat_n("file.rs", 5001)).unwrap();
+        assert_eq!(matches.len(), 5000);
+        assert_eq!(matches[4999], 4999);
+    }
+
     use super::quick_score;
 
     #[test]
