@@ -2571,10 +2571,18 @@ Scripted driving, for tests and demos that must not touch the real mouse or
 keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-- Steps are separated by `;` and run in order. The table below is every step
+- Steps are separated by `;` and run in order, or one per line when the text has a
+  line break; then a `;` belongs to its step (`console node -e "a();b()"`).
+  `qa/run.ps1` passes one step per line. The table below is every step
   `parse_step` knows.
 - `App::run_script` runs the next step only when the active page has finished
-  loading, the camera has no target left, and the page has been framed.
+  loading, the camera has no target left, and the page has been framed. While the
+  window cannot draw (minimised, smaller than `can_show`, occluded) it does not wait
+  for frames that will not come.
+- `about_to_wait` wakes at `Script::not_before` for the next step and does not
+  redraw while a script only waits: a step asks for a frame after it runs, so a
+  script waiting draws nothing (canvas/idle-no-frames.scn) and one in a minimised
+  window still reaches its `restore` and `quit`.
 - `Script::next` leaves 120 ms between steps so each one draws. `wait` steps are
   consumed there.
 
@@ -2658,7 +2666,7 @@ keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" 
 | `open` | `open <path>` | Show an image, video or PDF in the viewer; a path in the folder, or anywhere on the disk. |
 | `focus` | `focus page\|app` | Give the keyboard to the webview on screen, or back to the window: what clicking one or the other does. |
 | `updates` | `updates` | Look for a newer version of the app now. |
-| `resize` | `resize <width> <height>` | Resize the window, in physical pixels. |
+| `resize` | `resize <width> <height>` | Resize the window, in physical pixels, no smaller than its minimum size (`MIN_WINDOW`, logical), as a drag of its border would; winit does not hold a requested size to the minimum. |
 | `maximize` | `maximize` | Maximize the window. |
 | `trust` | `trust` | What a click on *Restricted mode* in the status bar does: ask about the first folder not trusted. |
 | `churn` | `churn` | Log what kept the app busy in the last minute as "script: churn: a in folder: written N times; ...". |
@@ -4080,11 +4088,11 @@ Configuration carries no comments either; what they said:
 
 ## Idle and redraw loop
 
-- The app draws only when something asked for a frame. Loading pages, background work and
-  scripts do not redraw at the display rate: `about_to_wait` ticks every 100 ms while one of
-  them runs and redraws on a tick only when the scan counters moved, background work is
-  active, or a script runs. `redraw` no longer asks for another frame because a page is
-  loading.
+- The app draws only when something asked for a frame. Loading pages and background work
+  do not redraw at the display rate: `about_to_wait` ticks every 100 ms while one of them
+  runs and redraws on a tick only when the scan counters moved or background work is
+  active. A script wakes the loop at its next step and draws only after a step runs.
+  `redraw` no longer asks for another frame because a page is loading.
 - Notices no longer keep the loop busy. `Extensions::next_notice_change` gives the instant
   the first one expires and `about_to_wait` waits until then.
 - The agent pulse in `ui.rs` steps at 10 Hz and asks for a repaint every 100 ms.
@@ -4095,7 +4103,10 @@ Configuration carries no comments either; what they said:
   (every frame only while the list auto-scrolls); winit sends no cursor events during an OS
   drag, so some polling is needed.
 - Background work (`poll_background` busy) still redraws at 10 Hz while it runs; it does not
-  report which of its parts changed what is shown.
+  report which of its parts changed what is shown. A script that waits does not.
+- A console that printed asks for one frame: `Consoles::poll` sets `printed` when a
+  `Terminal::poll` changed the screen, and `poll_background` redraws for it. Without it a
+  shown console stayed as it was, and kept its news mark, until something else drew.
 - The script step `frames` logs how many frames were drawn since the last one and
   the slowest of them (build and render, ms); canvas/idle-no-frames.scn and
   edit/typing-latency.scn use it.

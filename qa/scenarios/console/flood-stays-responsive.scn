@@ -15,3 +15,5 @@ mark a-flood-running
 wait 60000
 term has 1 flood-done
 mark b-flood-done
+wait 500
+quit

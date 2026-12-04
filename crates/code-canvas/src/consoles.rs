@@ -422,6 +422,7 @@ pub struct Consoles {
     /// Cards that were left with no console, to be closed.
     pub emptied: Vec<u64>,
     pub changed: bool,
+    pub printed: bool,
     /// The size of the screen drawn last, in letters: what a new shell is started with.
     pub size: Option<(u16, u16)>,
 }
@@ -759,7 +760,7 @@ impl Consoles {
         let mut dirs = Vec::new();
         for tab in self.tabs.iter_mut() {
             let Some(term) = tab.term.as_mut() else { continue };
-            term.poll();
+            self.printed |= term.poll();
             tab.news |= std::mem::take(&mut term.news);
             let shell = term.shell_mut();
             tab.broke |= std::mem::take(&mut shell.failed) > 0;

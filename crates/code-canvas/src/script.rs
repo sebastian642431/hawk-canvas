@@ -229,7 +229,8 @@ fn parse_step(text: &str) -> Option<Step> {
 impl Script {
     pub fn parse(text: &str) -> Script {
         let mut steps = VecDeque::new();
-        for part in text.split(';').filter(|p| !p.trim().is_empty()) {
+        let separator = if text.contains('\n') { '\n' } else { ';' };
+        for part in text.split(separator).filter(|p| !p.trim().is_empty()) {
             match parse_step(part) {
                 Some(s) => steps.push_back(s),
                 None => log::warn!("script: ignoring unknown step '{}'", part.trim()),
@@ -298,6 +299,15 @@ mod tests {
         assert_eq!(
             s.steps,
             vec![Step::Tab(2), Step::FileTab("open src/a b.rs".into()), Step::FileTab("canvas".into())]
+        );
+    }
+
+    #[test]
+    fn steps_on_lines_keep_their_semicolons() {
+        let s = Script::parse("wait 10\r\nconsole node -e \"for(let i=0;i<2;i++)f()\"\n\nquit\n");
+        assert_eq!(
+            s.steps,
+            vec![Step::Wait(10), Step::Console("node -e \"for(let i=0;i<2;i++)f()\"".into()), Step::Quit]
         );
     }
 }
