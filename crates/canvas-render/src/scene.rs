@@ -515,33 +515,70 @@ impl SceneGpu {
             }
             Lod::Lines | Lod::Tokens => {
                 self.scratch.clear();
-                let (scratch, slots) = (&mut self.scratch, &self.slots);
-                layout.visit_visible(view, |_, n| {
-                    if let NodeKind::File(fi) = n.kind {
-                        let f = &repo.files[fi];
-                        for (_, lines) in n.visible_lines(view, f.line_count()) {
-                            for c in lines.start / CHUNK_LINES..=(lines.end - 1) / CHUNK_LINES {
-                                let toks = tokens.chunk(fi, f, c);
-                                let cl = f.chunk_lines(c);
-                                let r = lines.start.max(cl.start)..lines.end.min(cl.end);
-                                let wrap = n.wrap.as_deref();
-                                let slot = slots[fi] as usize;
-                                if lod == Lod::Lines {
-                                    push_lines(slot, wrap, toks, cl.start, r, scratch);
-                                } else {
-                                    push_tokens(slot, wrap, toks, cl.start, r, scratch);
-                                }
-                            }
-                        }
-                    }
-                    scratch.len() < MAX_DYNAMIC_INSTANCES
-                });
+                generate_dynamic(
+                    repo,
+                    layout,
+                    tokens,
+                    view,
+                    lod,
+                    &self.slots,
+                    &mut self.scratch,
+                    MAX_DYNAMIC_INSTANCES,
+                );
                 self.dynamic.write(device, queue, bytemuck::cast_slice(&self.scratch));
                 self.dynamic_len = self.scratch.len() as u32;
                 if self.dynamic_len > 0 {
                     self.code_ranges.push(0..self.dynamic_len);
                 }
                 self.dynamic_len
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_dynamic(
+    repo: &Repo,
+    layout: &Layout,
+    tokens: &mut TokenCache,
+    view: &Rect,
+    lod: Lod,
+    slots: &[u32],
+    scratch: &mut Vec<CodeInstance>,
+    limit: usize,
+) {
+    let mut i = 0;
+    while i < layout.nodes.len() && scratch.len() < limit {
+        let n = &layout.nodes[i];
+        let mut rect = n.rect;
+        if !n.is_dir() {
+            rect.y -= FILE_LABEL_H;
+            rect.h += FILE_LABEL_H;
+        }
+        if !rect.intersects(view) {
+            i = n.subtree_end as usize;
+            continue;
+        }
+        i += 1;
+        if let NodeKind::File(fi) = n.kind {
+            let f = &repo.files[fi];
+            for (_, lines) in n.visible_lines(view, f.line_count()) {
+                for c in lines.start / CHUNK_LINES..=(lines.end - 1) / CHUNK_LINES {
+                    if scratch.len() >= limit {
+                        return;
+                    }
+                    let toks = tokens.chunk(fi, f, c);
+                    let cl = f.chunk_lines(c);
+                    let r = lines.start.max(cl.start)..lines.end.min(cl.end);
+                    let wrap = n.wrap.as_deref();
+                    let slot = slots[fi] as usize;
+                    if lod == Lod::Lines {
+                        push_lines(slot, wrap, toks, cl.start, r, scratch);
+                    } else {
+                        push_tokens(slot, wrap, toks, cl.start, r, scratch);
+                    }
+                    scratch.truncate(limit);
+                }
             }
         }
     }
@@ -642,6 +679,31 @@ mod tests {
     use canvas_core::LayoutFilter;
 
     use super::*;
+
+    #[test]
+    fn dynamic_generation_stops_before_later_files_and_chunks() {
+        let dir = std::env::temp_dir().join(format!("hawk-dynamic-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(dir.join(name), "let value = 1;\n".repeat(CHUNK_LINES * 3)).unwrap();
+        }
+        let repo = scan(&dir, &ScanOptions::default(), None);
+        let layout = Layout::build(&repo);
+        let slots: Vec<_> = (0..repo.files.len() as u32).collect();
+        let view = layout.nodes[0].rect;
+        for lod in [Lod::Lines, Lod::Tokens] {
+            let mut tokens = TokenCache::default();
+            let mut out = Vec::new();
+            generate_dynamic(&repo, &layout, &mut tokens, &view, lod, &slots, &mut out, 0);
+            assert!(out.is_empty());
+            assert!(tokens.is_empty());
+            generate_dynamic(&repo, &layout, &mut tokens, &view, lod, &slots, &mut out, 3);
+            assert_eq!(out.len(), 3);
+            assert_eq!(tokens.len(), 1);
+            assert!(out.iter().all(|instance| instance.file == out[0].file));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     struct Mirror {
         old: Vec<CodeInstance>,

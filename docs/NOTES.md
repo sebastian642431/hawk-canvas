@@ -3925,3 +3925,38 @@ Configuration carries no comments either; what they said:
   files to the system clipboard to paste in Explorer, arrow keys moving the
   selection, and moving the open editor to the new path (it closes; the file
   keeps its card).
+
+
+## W1-F: bounded frame work (implementation handoff)
+
+Confirmed cl-render#3/#14/#16 and cx-render#1/#3/#4 against this worktree.
+No cargo command, build, test execution, app launch, benchmark, or commit was performed.
+Direct rustfmt and git diff --check were used; runtime and performance remain unverified.
+
+- Overlay pruning rejects sub-pixel rectangles and subtrees too small for any label.
+  The plan's universal 46 * scale width assumption is false: file titles use width > 30
+  and FILE_LABEL_H * zoom >= 9; file status text has a separate height/fit test.
+  Pruning therefore preserves those cases rather than hiding valid titles/status text.
+- Selection processing intersects source-line selections with Node::visible_lines,
+  preserving source endpoint columns and the existing cell clipping.
+- Dynamic geometry traversal terminates at the output budget rather than visiting later
+  siblings. A chunk is the generation unit: the final chunk may temporarily exceed the
+  budget before truncation. Uploaded output never exceeds MAX_DYNAMIC_INSTANCES.
+- Text cache age advances in end_frame; atlas trim runs with the 60-frame eviction pass.
+  The unit test checks the CPU clock/cadence; actual two-pane GPU prepare calls still
+  require verification.
+- Explorer filtering caches lowercase paths and shared result indices in egui UI state.
+  Page identity and the existing tree_dirty signal invalidate the cache. File insertion,
+  removal, full reload, and relayout already set that signal. This is conservative:
+  opening/rebuilding the tree can rebuild the cache even without a file-list change.
+  Same-page unchanged redraws do not enumerate files or copy the result vector.
+- Scene-level sub-pixel instance culling is still outstanding: SceneGpu::prepare and
+  cull_ranges have no zoom input. Passing zoom requires the caller in canvas-render/src/lib.rs,
+  which is outside the assigned edit scope; approval was requested but not received.
+  update_bench changes are also outside the listed editable files and were not made.
+
+Verifier: run workspace fmt/clippy/tests, canvas/search/edit QA (especially split panes,
+30-46 px file titles, wrapped selection, and file add/remove/rename with a filter active),
+and compare update_bench plus whole-repository zoom-out frame costs before/after.
+Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
+culling only after coordinating the extra caller/culling regions with the owner.
