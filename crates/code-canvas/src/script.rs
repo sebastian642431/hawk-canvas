@@ -30,6 +30,7 @@ pub enum Step {
     Palette(String),
     Edit(String),
     Type(String),
+    Typed(String),
     Key(String),
     Caret(usize, usize),
     Press(String),
@@ -141,6 +142,7 @@ fn parse_step(text: &str) -> Option<Step> {
         "palette" => Step::Palette(arg.into()),
         "edit" => Step::Edit(arg.into()),
         "type" => Step::Type(arg.into()),
+        "typed" => Step::Typed(arg.into()),
         "key" => Step::Key(arg.into()),
         "press" => Step::Press(arg.into()),
         "caret" => {

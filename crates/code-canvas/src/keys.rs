@@ -19,6 +19,12 @@ pub enum Command {
     AllOccurrences,
     CaretAbove,
     CaretBelow,
+    ToggleComment,
+    MoveLinesUp,
+    MoveLinesDown,
+    DuplicateLinesUp,
+    DuplicateLinesDown,
+    DeleteLines,
     GoToDefinition,
     OpenFolder,
     CloseFolder,
@@ -172,6 +178,26 @@ pub const COMMANDS: &[CommandInfo] = &[
         &["ctrl+alt+down"],
     ),
     info(
+        Command::ToggleComment,
+        "toggleLineComment",
+        "Comment or uncomment the lines",
+        "Editing",
+        Scope::Window,
+        &["ctrl+/"],
+    ),
+    info(Command::MoveLinesUp, "moveLinesUp", "Move the lines up", "Editing", Scope::Window, &["alt+up"]),
+    info(Command::MoveLinesDown, "moveLinesDown", "Move the lines down", "Editing", Scope::Window, &["alt+down"]),
+    info(Command::DuplicateLinesUp, "copyLinesUp", "Copy the lines above", "Editing", Scope::Window, &["shift+alt+up"]),
+    info(
+        Command::DuplicateLinesDown,
+        "copyLinesDown",
+        "Copy the lines below",
+        "Editing",
+        Scope::Window,
+        &["shift+alt+down"],
+    ),
+    info(Command::DeleteLines, "deleteLines", "Delete the lines", "Editing", Scope::Window, &["ctrl+shift+k"]),
+    info(
         Command::ToggleLeftPanel,
         "toggleLeftPanel",
         "Show or hide the left panel",
@@ -239,6 +265,18 @@ pub const COMMANDS: &[CommandInfo] = &[
 impl Command {
     pub fn is_caret(self) -> bool {
         matches!(self, Command::NextOccurrence | Command::AllOccurrences | Command::CaretAbove | Command::CaretBelow)
+    }
+
+    pub fn is_line_edit(self) -> bool {
+        matches!(
+            self,
+            Command::ToggleComment
+                | Command::MoveLinesUp
+                | Command::MoveLinesDown
+                | Command::DuplicateLinesUp
+                | Command::DuplicateLinesDown
+                | Command::DeleteLines
+        )
     }
 
     pub fn info(self) -> &'static CommandInfo {
@@ -471,6 +509,22 @@ mod tests {
 
     fn chord(text: &str) -> Chord {
         Chord::parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_line_commands_have_the_vs_code_keys_and_run_before_the_editor_sees_them() {
+        let keys = Keymap::new(&KeyFile::default());
+        for (text, command) in [
+            ("ctrl+/", Command::ToggleComment),
+            ("alt+up", Command::MoveLinesUp),
+            ("alt+down", Command::MoveLinesDown),
+            ("shift+alt+up", Command::DuplicateLinesUp),
+            ("shift+alt+down", Command::DuplicateLinesDown),
+            ("ctrl+shift+k", Command::DeleteLines),
+        ] {
+            assert_eq!(keys.command(&chord(text)), Some(command), "{text}");
+            assert!(command.is_line_edit() && !command.reachable_from_a_page(), "{text}");
+        }
     }
 
     #[test]

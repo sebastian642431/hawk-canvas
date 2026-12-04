@@ -2372,6 +2372,7 @@ impl App {
     }
 
     fn save_file(&mut self, index: usize, rel: &str, format: bool) -> bool {
+        self.tidy_for_save(index, rel);
         let Some((path, text)) = self.to_write(index, rel) else { return false };
         let written = crate::files::write_atomic(&path, text.as_bytes());
         let saved = self.wrote(index, rel, &path, &text, written, format);
@@ -2379,6 +2380,17 @@ impl App {
             page.refresh_git();
         }
         saved
+    }
+
+    fn tidy_for_save(&mut self, index: usize, rel: &str) {
+        let (trim, newline) = (self.ui.prefs.trim_trailing_whitespace, self.ui.prefs.insert_final_newline);
+        if !trim && !newline {
+            return;
+        }
+        let Some(page) = self.pages.get_mut(index).filter(|page| page.shared.is_none()) else { return };
+        if let Some(editor) = page.editors.get_mut(rel).filter(|editor| editor.dirty) {
+            editor.tidy(trim, newline);
+        }
     }
 
     fn to_write(&self, index: usize, rel: &str) -> Option<(PathBuf, String)> {
@@ -2449,6 +2461,7 @@ impl App {
                 }
                 continue;
             }
+            self.tidy_for_save(index, &rel);
             if let Some((path, text)) = self.to_write(index, &rel) {
                 writes.push((index, rel, path, text));
             }
@@ -2758,6 +2771,36 @@ impl App {
         self.request_redraw();
     }
 
+    fn editor_options(&self) -> crate::editor::Options {
+        let prefs = &self.ui.prefs;
+        crate::editor::Options {
+            tab_size: prefs.tab_size.clamp(1, 16) as usize,
+            insert_spaces: prefs.insert_spaces,
+            auto_close: prefs.auto_close,
+        }
+    }
+
+    fn line_command(&mut self, command: Command) {
+        let options = self.editor_options();
+        let Some(editor) = self.pages.get_mut(self.active).and_then(|page| page.editor_mut()) else { return };
+        editor.options = options;
+        let changed = match command {
+            Command::ToggleComment => editor.toggle_comment(),
+            Command::MoveLinesUp => editor.move_lines(false),
+            Command::MoveLinesDown => editor.move_lines(true),
+            Command::DuplicateLinesUp => editor.duplicate_lines(false),
+            Command::DuplicateLinesDown => editor.duplicate_lines(true),
+            Command::DeleteLines => editor.delete_lines(),
+            _ => false,
+        };
+        self.completion = None;
+        if changed {
+            self.after_edit();
+            self.keep_caret_visible();
+        }
+        self.request_redraw();
+    }
+
     fn edit_key(&mut self, event: &KeyEvent) -> bool {
         let cmd = (self.mods.control_key() && !self.mods.alt_key()) || self.mods.super_key();
         let shift = self.mods.shift_key();
@@ -2797,10 +2840,12 @@ impl App {
             }
         }
         let in_tab = self.ui.tabs.front().is_some();
+        let options = self.editor_options();
         let Some(page) = self.pages.get_mut(self.active) else { return false };
         let rows = if in_tab { None } else { page.edited_wrap() };
         let rows = rows.as_deref();
         let Some(editor) = page.editor_mut() else { return false };
+        editor.options = options;
         let mut changed = false;
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -2874,7 +2919,7 @@ impl App {
             },
             _ => match event.text.as_deref() {
                 Some(text) if !cmd && !text.chars().any(char::is_control) => {
-                    editor.insert(text);
+                    editor.type_text(text);
                     changed = true;
                 }
                 _ => return false,
@@ -3917,7 +3962,8 @@ impl App {
         if in_tab && self.tab_key(event) {
             return;
         }
-        let before_editor = bound.is_some_and(|i| i.command.is_caret()) || (bound.is_some() && alt && !cmd);
+        let before_editor =
+            bound.is_some_and(|i| i.command.is_caret() || i.command.is_line_edit()) || (bound.is_some() && alt && !cmd);
         if !before_editor && self.edit_key(event) {
             return;
         }
@@ -3990,6 +4036,12 @@ impl App {
             Command::NextOccurrence | Command::AllOccurrences | Command::CaretAbove | Command::CaretBelow => {
                 self.caret_command(command)
             }
+            Command::ToggleComment
+            | Command::MoveLinesUp
+            | Command::MoveLinesDown
+            | Command::DuplicateLinesUp
+            | Command::DuplicateLinesDown
+            | Command::DeleteLines => self.line_command(command),
             Command::GoToDefinition => self.go_to_definition(),
             Command::OpenFolder => self.pick_folder(),
             Command::CloseFolder if self.ui.tabs.front().is_some() => {
@@ -4873,6 +4925,16 @@ impl App {
                 self.after_edit();
                 self.update_completion();
                 self.ask_completion();
+            }
+            Step::Typed(text) => {
+                let options = self.editor_options();
+                if let Some(e) = self.pages.get_mut(self.active).and_then(|p| p.editor_mut()) {
+                    e.options = options;
+                    for c in text.chars() {
+                        e.type_text(&c.to_string());
+                    }
+                }
+                self.after_edit();
             }
             Step::Key(name)
                 if self.completion.is_some() && matches!(name.as_str(), "up" | "down" | "enter" | "tab" | "escape") =>

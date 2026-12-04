@@ -40,6 +40,11 @@ pub struct Prefs {
     #[serde(skip_serializing)]
     pub docked: Vec<String>,
     pub console_profile: String,
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+    pub trim_trailing_whitespace: bool,
+    pub insert_final_newline: bool,
+    pub auto_close: bool,
 }
 
 impl Default for Prefs {
@@ -81,6 +86,11 @@ impl Default for Prefs {
             other_panel: false,
             docked: Vec::new(),
             console_profile: String::new(),
+            tab_size: 4,
+            insert_spaces: true,
+            trim_trailing_whitespace: false,
+            insert_final_newline: false,
+            auto_close: true,
         }
     }
 }
@@ -118,6 +128,22 @@ mod tests {
 
     fn read(json: &str) -> Prefs {
         serde_json::from_str::<Prefs>(json).unwrap().settled()
+    }
+
+    #[test]
+    fn the_editor_settings_default_to_what_vs_code_does_and_survive_a_round_trip() {
+        let fresh = Prefs::default();
+        assert_eq!(fresh.tab_size, 4);
+        assert!(fresh.insert_spaces && fresh.auto_close);
+        assert!(!fresh.trim_trailing_whitespace && !fresh.insert_final_newline);
+        let old = read(r#"{"edit": true}"#);
+        assert_eq!((old.tab_size, old.insert_spaces, old.auto_close), (4, true, true));
+        let set = read(
+            r#"{"tab_size": 2, "insert_spaces": false, "trim_trailing_whitespace": true, "insert_final_newline": true, "auto_close": false}"#,
+        );
+        assert_eq!(set.tab_size, 2);
+        assert!(!set.insert_spaces && set.trim_trailing_whitespace && set.insert_final_newline && !set.auto_close);
+        assert_eq!(read(&serde_json::to_string(&set).unwrap()), set);
     }
 
     #[test]

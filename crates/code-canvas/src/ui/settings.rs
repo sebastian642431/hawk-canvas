@@ -127,6 +127,20 @@ pub fn ask_reset(st: &mut UiState, ext: &crate::ext::Extensions) {
 const HEAD: f32 = 46.0;
 const NAV: f32 = 190.0;
 
+const AUTO_CLOSE: (&str, &str) = (
+    "Close brackets and quotes automatically",
+    "Typing an opener adds its closer; typing the closer skips over it, Backspace removes the pair, and typing an opener over a selection wraps it.",
+);
+const INSERT_SPACES: (&str, &str) = (
+    "Indent with spaces",
+    "Tab inserts spaces; off inserts a tab character. A file that already indents with tabs keeps tabs.",
+);
+const TRIM_TRAILING: (&str, &str) =
+    ("Trim trailing whitespace on save", "Removes spaces and tabs at the end of each line when a file is saved.");
+const FINAL_NEWLINE: (&str, &str) =
+    ("Insert a final newline on save", "Ends a saved file with a line break if it does not have one.");
+const TAB_SIZE: (&str, &str) = ("Tab size", "How many spaces one indent step inserts.");
+
 const EDITING: [(&str, &str); 10] = [
     (
         "Show newer versions of dependencies",
@@ -396,7 +410,17 @@ fn general(ui: &mut egui::Ui, st: &mut UiState, f: &str, actions: &mut Vec<Actio
     }
     let editing = EDITING
         .iter()
-        .chain([&SYMBOLS_PANEL, &MINIMAP, &BLAME_LINE, &LAST_CHANGE])
+        .chain([
+            &SYMBOLS_PANEL,
+            &MINIMAP,
+            &BLAME_LINE,
+            &LAST_CHANGE,
+            &AUTO_CLOSE,
+            &INSERT_SPACES,
+            &TRIM_TRAILING,
+            &FINAL_NEWLINE,
+            &TAB_SIZE,
+        ])
         .any(|(label, about)| hit(f, &[label, about, "Help while editing"]));
     if editing {
         let f = if hit(f, &["Help while editing"]) { "" } else { f };
@@ -418,6 +442,18 @@ fn general(ui: &mut egui::Ui, st: &mut UiState, f: &str, actions: &mut Vec<Actio
             option(ui, f, &mut next.symbols_panel, SYMBOLS_PANEL);
             option(ui, f, &mut next.blame_line, BLAME_LINE);
             option(ui, f, &mut next.last_change, LAST_CHANGE);
+            option(ui, f, &mut next.auto_close, AUTO_CLOSE);
+            option(ui, f, &mut next.insert_spaces, INSERT_SPACES);
+            option(ui, f, &mut next.trim_trailing_whitespace, TRIM_TRAILING);
+            option(ui, f, &mut next.insert_final_newline, FINAL_NEWLINE);
+            if hit(f, &[TAB_SIZE.0, TAB_SIZE.1]) {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut next.tab_size).range(1..=8));
+                    ui.label(RichText::new(TAB_SIZE.0).color(pal().text));
+                });
+                note(ui, TAB_SIZE.1);
+                ui.add_space(4.0);
+            }
         });
     }
     let assistants =
