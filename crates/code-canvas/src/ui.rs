@@ -5265,6 +5265,9 @@ pub enum Asked {
     SyncInstall,
     SyncCommand,
     Defaults,
+    Crashed {
+        file: std::path::PathBuf,
+    },
     Trust {
         folder: std::path::PathBuf,
         shared: bool,

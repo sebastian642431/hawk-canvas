@@ -13,6 +13,7 @@ mod codex;
 mod codicons;
 mod commit_ai;
 mod consoles;
+mod crash;
 mod doodle;
 mod editor;
 mod ext;
@@ -58,21 +59,17 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-struct Tee(Mutex<Option<std::fs::File>>);
+struct Tee(Mutex<crash::Capped<std::fs::File>>);
 
 impl Write for Tee {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(f) = self.0.lock().unwrap().as_mut() {
-            let _ = f.write_all(buf);
-        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).write_line(buf);
         let _ = std::io::stderr().write_all(buf);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(f) = self.0.lock().unwrap().as_mut() {
-            let _ = f.flush();
-        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).flush();
         Ok(())
     }
 }
@@ -81,30 +78,38 @@ fn log_path() -> PathBuf {
     session::data_dir().join("hawk-canvas.log")
 }
 
+pub fn started() -> std::time::Instant {
+    *STARTED.get_or_init(std::time::Instant::now)
+}
+
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn init_logging() {
+    crash::rotate_log(&log_path());
+    crash::forget_old_crashes(&session::data_dir(), 20);
     let file = std::fs::File::create(log_path()).ok();
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn,egui_wgpu=warn"),
     )
-    .target(env_logger::Target::Pipe(Box::new(Tee(Mutex::new(file)))))
+    .target(env_logger::Target::Pipe(Box::new(Tee(Mutex::new(crash::Capped::new(file, crash::LOG_LIMIT))))))
     .init();
 
     let default_hook = std::panic::take_hook();
-    // A test instance (a QA script or the benchmark) only writes the crash to its log: a window would pop up on
-    // the screen of whoever is working while the tests run.
-    let testing = std::env::var_os("CODE_CANVAS_SCRIPT").is_some() || std::env::var_os("CODE_CANVAS_BENCH").is_some();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("panic: {info}");
         default_hook(info);
-        if testing {
-            return;
-        }
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title("Hawk Canvas crashed")
-            .set_description(format!("{info}\n\nDetails were written to:\n{}", log_path().display()))
-            .show();
+        let location = info.location().map_or_else(|| "unknown".to_string(), |l| l.to_string());
+        let message = info.to_string();
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        record_crash(&message, &location, &backtrace);
     }));
+}
+
+pub fn record_crash(message: &str, location: &str, backtrace: &str) -> Option<PathBuf> {
+    let text = crash::crash_text(message, location, backtrace, env!("CARGO_PKG_VERSION"));
+    let path = crash::write_crash(&session::data_dir(), crash::unix_now(), &text);
+    log::error!("{text}");
+    path
 }
 
 fn install_extensions(args: &[String]) -> i32 {
@@ -149,9 +154,11 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
+    started();
+    canvas_render::text::preload_fonts();
     init_logging();
     log::info!("Hawk Canvas {} — log: {}", env!("CARGO_PKG_VERSION"), log_path().display());
-    update::clean_up();
+    let _ = std::thread::Builder::new().name("clean-up".into()).spawn(update::clean_up);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--install-extension") {
@@ -174,5 +181,6 @@ fn main() -> anyhow::Result<()> {
     ext::set_ui_waker(waker.clone());
     let mut app = app::App::new(paths, waker);
     event_loop.run_app(&mut app)?;
+    crash::mark_clean_exit(&session::data_dir());
     Ok(())
 }
