@@ -432,6 +432,14 @@ impl Notice {
     fn is_question(&self) -> bool {
         self.reply_to.is_some() || self.own.is_some()
     }
+
+    fn lifetime(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(match (&self.own, self.reply_to) {
+            (Some(_), _) => 3600,
+            (None, Some(_)) => 300,
+            (None, None) => 9,
+        })
+    }
 }
 
 pub enum NodeStatus {
@@ -1177,6 +1185,10 @@ impl Extensions {
         self.installed.iter().any(|e| e.id == id)
     }
 
+    pub fn next_notice_change(&self) -> Option<Instant> {
+        self.notices.iter().map(|n| n.at + n.lifetime()).min()
+    }
+
     pub fn notice(&mut self, level: Level, source: &str, text: impl Into<String>) {
         let text = text.into();
         self.log_line(&format!("[{source}] {text}"));
@@ -1915,14 +1927,7 @@ impl Extensions {
         let before = self.notices.len();
         let expired: Vec<usize> = (0..self.notices.len())
             .rev()
-            .filter(|&i| {
-                self.notices[i].at.elapsed().as_secs_f32()
-                    > match (&self.notices[i].own, self.notices[i].reply_to) {
-                        (Some(_), _) => 3600.0,
-                        (None, Some(_)) => 300.0,
-                        (None, None) => 9.0,
-                    }
-            })
+            .filter(|&i| self.notices[i].at.elapsed() > self.notices[i].lifetime())
             .collect();
         for i in expired {
             self.answer_notice(i, None);
