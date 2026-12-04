@@ -4145,3 +4145,9 @@ both parent and descendant termination and subsequent git reuse. Stress incoming
 metadata/file floods, a host that stops reading relay control, and concurrent room
 operations. Measure queue memory and polling latency. Snapshot latency and UI
 cancellation remain explicitly incomplete pending the scope decision above.
+## Test helpers spawn console programs without a window
+Every console program a test starts (git in the git.rs test repos, cmd mklink in the
+extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
+run from an agent or an IDE, so a child without the flag gets a brand-new console, which
+Windows hands to Windows Terminal: each spawn opened an empty terminal window on the
+user's screen. Production spawns of console programs already set the flag.

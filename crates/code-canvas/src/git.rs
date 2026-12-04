@@ -2307,12 +2307,23 @@ pub fn head_named(head: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn git_in(dir: &Path) -> Command {
+        let mut c = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        c.arg("-C").arg(dir);
+        c
+    }
+
     fn temp_repo(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("code-canvas-test-git-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let ok = Command::new("git").arg("-C").arg(&dir).args(args).output().map(|o| o.status.success());
+            let ok = git_in(&dir).args(args).output().map(|o| o.status.success());
             assert_eq!(ok.ok(), Some(true), "git {args:?}");
         };
         run(&["init", "-q"]);
@@ -2340,7 +2351,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "alpha").unwrap();
         std::fs::write(dir.join("b.txt"), "beta").unwrap();
         for args in [vec!["add", "."], vec!["commit", "-q", "-m", "x"]] {
-            assert!(Command::new("git").arg("-C").arg(&dir).args(&args).output().unwrap().status.success());
+            assert!(git_in(&dir).args(&args).output().unwrap().status.success());
         }
         let named = vec!["HEAD:a.txt".to_string(), "HEAD:nope.txt".to_string(), "HEAD:b.txt".to_string()];
         let got = blobs(&dir, &named);
