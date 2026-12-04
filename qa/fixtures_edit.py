@@ -79,14 +79,8 @@ def edit_carets(root):
 
 
 def edit_commands(root):
-    write(root, "lines.rs", "one
-two
-three
-four
-")
-    write(root, "pairs.rs", "a
-b
-")
+    write(root, "lines.rs", "one\ntwo\nthree\nfour\n")
+    write(root, "pairs.rs", "a\nb\n")
 
 
 FIXTURES = {
