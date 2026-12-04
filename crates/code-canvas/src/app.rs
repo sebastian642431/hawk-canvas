@@ -1723,6 +1723,7 @@ impl App {
                 untracked: false,
                 place: None,
                 nothing_open: me.pages.is_empty(),
+                docs: None,
             });
             me.request_redraw();
         };
@@ -1751,6 +1752,7 @@ impl App {
                 untracked: false,
                 place: None,
                 nothing_open: false,
+                docs: None,
             });
             return self.request_redraw();
         };
@@ -1758,11 +1760,16 @@ impl App {
         let change = page.git.as_ref().and_then(|git| git.change(&f.rel_path));
         let readable = Lod::for_zoom(page.camera.zoom) == Lod::Text;
         let index_shown = page.diff_side(&f.rel_path) == Some(crate::page::DiffSide::Staged);
-        let row = n.cell_at(world, f.line_count()).filter(|_| readable && page.showing.is_none() && !index_shown);
-        let row = row.map(|(row, _)| row);
+        let cell = n.cell_at(world, f.line_count()).filter(|_| readable && page.showing.is_none() && !index_shown);
+        let row = cell.map(|(row, _)| row);
+        let col = cell.map_or(0, |(_, col)| col as usize);
         let line = row.and_then(|row| match page.rows(&f.rel_path) {
             Some(rows) => rows.get(row as usize).filter(|row| row.kind != crate::git::RowKind::Gap).map(|row| row.line),
             None => Some(row),
+        });
+        let docs = line.and_then(|line| {
+            let line = line as usize;
+            crate::docs::in_manifest(&f.name, f.text(), line).or_else(|| crate::docs::at(&f.name, f.line(line), col))
         });
         let changed_here = |line: &u32| {
             let Some(change) = change.filter(|change| !change.unsaved) else { return false };
@@ -1780,6 +1787,7 @@ impl App {
             untracked: change.is_some_and(|change| change.change == crate::git::Change::Untracked),
             place: None,
             nothing_open: false,
+            docs,
         });
         self.request_redraw();
     }
@@ -5853,6 +5861,7 @@ impl App {
             self.pages.iter().filter(|p| !p.is_waiting()).map(|p| (p.root.clone(), !p.only)).collect();
         self.watcher.set_folders(&folders);
         if let Some(batch) = self.watcher.poll() {
+            self.web_changed(&batch.files);
             self.on_disk_changes_later(batch);
             changed = true;
         }

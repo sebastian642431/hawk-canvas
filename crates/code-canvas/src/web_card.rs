@@ -17,6 +17,48 @@ pub const HANDLE: &str = "web-page";
 pub const TITLE_CHARS: usize = 120;
 pub const URL_CHARS: usize = 300;
 const KEPT_PICTURES: usize = 24;
+pub const TEXT_CAP: usize = 200_000;
+pub const PATH_CHARS: usize = 1024;
+pub const RELOAD_AFTER_MS: u64 = 500;
+const QUIET_DIRS: [&str; 5] = ["target", "node_modules", ".git", ".hawk", ".next"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Pin {
+    File(String),
+    Console(u64),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Device {
+    #[default]
+    Phone,
+    Tablet,
+    Desktop,
+}
+
+impl Device {
+    pub const ALL: [Device; 3] = [Device::Phone, Device::Tablet, Device::Desktop];
+
+    pub fn size(self) -> [f32; 2] {
+        match self {
+            Device::Phone => [390.0, 700.0],
+            Device::Tablet => [820.0, 760.0],
+            Device::Desktop => [1280.0, 760.0],
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Device::Phone => "phone",
+            Device::Tablet => "tablet",
+            Device::Desktop => "desktop",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Device> {
+        Device::ALL.into_iter().find(|device| device.name() == word)
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -27,6 +69,8 @@ pub struct WebCard {
     pub at: [f32; 4],
     pub parent: Option<u64>,
     pub follow_here: bool,
+    pub pin: Option<Pin>,
+    pub device: Option<Device>,
 }
 
 impl Default for WebCard {
@@ -38,6 +82,8 @@ impl Default for WebCard {
             at: [0.0, 0.0, WIDTH, HEIGHT],
             parent: None,
             follow_here: false,
+            pin: None,
+            device: None,
         }
     }
 }
@@ -76,6 +122,9 @@ impl WebCards {
         for card in &mut cards {
             card.parent = card.parent.filter(|p| ids.contains(p) && *p != card.id);
             card.title = plain(&card.title, TITLE_CHARS);
+            if matches!(&card.pin, Some(Pin::File(path)) if path.len() > PATH_CHARS) {
+                card.pin = None;
+            }
             let r = card.rect();
             card.set_rect(r);
         }
@@ -143,6 +192,32 @@ impl WebCards {
         };
         self.cards.push(card);
         Some(id)
+    }
+
+    pub fn find_pinned(&self, pin: &Pin, url: &str) -> Option<u64> {
+        self.cards.iter().find(|card| card.pin.as_ref() == Some(pin) && card.url == url).map(|card| card.id)
+    }
+
+    pub fn open_pinned(&mut self, url: &str, at: Rect, pin: Pin, device: Option<Device>) -> Option<u64> {
+        if !allowed(url) {
+            return None;
+        }
+        let id = self.take_id();
+        let at = [at.x, at.y, at.w, at.h];
+        self.cards.push(WebCard { id, url: url.into(), at, pin: Some(pin), device, ..Default::default() });
+        Some(id)
+    }
+
+    pub fn pinned_rects(&self, pin: &Pin) -> Vec<Rect> {
+        self.cards.iter().filter(|card| card.pin.as_ref() == Some(pin)).map(WebCard::rect).collect()
+    }
+
+    pub fn pins(&self) -> Vec<(u64, Pin)> {
+        self.cards.iter().filter_map(|card| Some((card.id, card.pin.clone()?))).collect()
+    }
+
+    pub fn has_preview(&self) -> bool {
+        self.cards.iter().any(|card| card.device.is_some())
     }
 
     fn take_id(&mut self) -> u64 {
@@ -251,6 +326,12 @@ pub fn child_place(parent: &Rect, children: &[Rect]) -> Rect {
     Rect::new(x, y, parent.w, parent.h)
 }
 
+pub fn pinned_place(anchor: &Rect, size: [f32; 2], beside: &[Rect]) -> Rect {
+    let x = anchor.right() + GAP;
+    let y = beside.iter().map(|r| r.bottom() + ROW_GAP).fold(anchor.y, f32::max);
+    Rect::new(x, y, size[0], size[1])
+}
+
 pub fn tidy_places(parent: &Rect, sizes: &[[f32; 2]]) -> Vec<Rect> {
     let x = parent.right() + GAP;
     let mut y = parent.y;
@@ -318,6 +399,46 @@ pub fn plain(text: &str, most: usize) -> String {
         true => joined.chars().take(most.saturating_sub(1)).chain(['…']).collect(),
         false => joined,
     }
+}
+
+pub fn page_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(TEXT_CAP));
+    for c in text.chars() {
+        let c = match c {
+            '\r' => continue,
+            '\n' | '\t' => c,
+            c if c.is_control() => ' ',
+            c => c,
+        };
+        if out.len() + c.len_utf8() > TEXT_CAP {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn for_assistant(url: &str, text: &str) -> String {
+    format!("Page: {}\n\n{}\n", plain(url, URL_CHARS), page_text(text).trim())
+}
+
+pub fn reloads_for(path: &Path) -> bool {
+    !path.components().any(|part| part.as_os_str().to_str().is_some_and(|part| QUIET_DIRS.contains(&part)))
+}
+
+pub fn assistant_of(command: &str) -> Option<&'static str> {
+    let first = command.split_whitespace().next()?;
+    let name = first.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".cmd")).unwrap_or(&name);
+    match name {
+        "claude" => Some("Claude"),
+        "codex" => Some("Codex"),
+        _ => None,
+    }
+}
+
+pub fn local_url(host: &str, port: u16) -> String {
+    format!("http://{host}:{port}/")
 }
 
 pub fn snapshot_key(url: &str) -> String {
@@ -656,5 +777,68 @@ mod tests {
         let mut pixels = vec![egui::Color32::WHITE; 16];
         pixels[5] = egui::Color32::BLACK;
         assert!(!blank(&egui::ColorImage::new([4, 4], pixels)));
+    }
+
+    #[test]
+    fn a_docs_card_is_pinned_to_its_file_and_comes_back_with_it() {
+        let mut cards = WebCards::default();
+        let pin = Pin::File("src/main.rs".into());
+        let file = Rect::new(0.0, 100.0, 400.0, 300.0);
+        let first = pinned_place(&file, [WIDTH, HEIGHT], &cards.pinned_rects(&pin));
+        assert_eq!((first.x, first.y), (file.right() + GAP, 100.0));
+        let one = cards.open_pinned("https://docs.rs/tokio", first, pin.clone(), None).unwrap();
+        let second = pinned_place(&file, [WIDTH, HEIGHT], &cards.pinned_rects(&pin));
+        assert_eq!(second.y, first.bottom() + ROW_GAP);
+        assert_eq!(cards.find_pinned(&pin, "https://docs.rs/tokio"), Some(one));
+        assert_eq!(cards.find_pinned(&pin, "https://docs.rs/serde"), None);
+        assert!(cards.open_pinned("file:///etc/passwd", first, pin.clone(), None).is_none());
+        let json = serde_json::to_string(&cards.saved()).unwrap();
+        let back = WebCards::from_saved(serde_json::from_str(&json).unwrap());
+        assert_eq!(back.get(one).unwrap().pin, Some(pin));
+        let old: Vec<WebCard> = serde_json::from_str(r#"[{"id":3,"url":"https://a.org"}]"#).unwrap();
+        assert_eq!(old[0].pin, None);
+        assert_eq!(old[0].device, None);
+    }
+
+    #[test]
+    fn a_preview_card_starts_as_a_phone_and_is_found_by_its_terminal() {
+        let mut cards = WebCards::default();
+        let at = Rect::new(0.0, 0.0, Device::default().size()[0], Device::default().size()[1]);
+        let id = cards.open_pinned("http://localhost:3000/", at, Pin::Console(7), Some(Device::Phone)).unwrap();
+        assert_eq!(cards.find_pinned(&Pin::Console(7), "http://localhost:3000/"), Some(id));
+        assert_eq!(cards.find_pinned(&Pin::Console(8), "http://localhost:3000/"), None);
+        assert!(cards.has_preview());
+        assert!(Device::Phone.size()[0] < Device::Tablet.size()[0]);
+        assert!(Device::Tablet.size()[0] < Device::Desktop.size()[0]);
+        assert_eq!(Device::parse("tablet"), Some(Device::Tablet));
+        assert_eq!(Device::parse("watch"), None);
+        assert_eq!(assistant_of("claude --resume"), Some("Claude"));
+        assert_eq!(assistant_of("C:\\bin\\codex.exe -m x"), Some("Codex"));
+        assert_eq!(assistant_of("cargo run"), None);
+        assert_eq!(local_url("127.0.0.1", 5173), "http://127.0.0.1:5173/");
+        assert!(allowed(&local_url("localhost", 3000)));
+    }
+
+    #[test]
+    fn page_text_for_an_assistant_is_capped_and_plain() {
+        let big = "ab\r\ncd\u{7}".repeat(TEXT_CAP);
+        let text = page_text(&big);
+        assert!(text.len() <= TEXT_CAP);
+        assert!(!text.contains('\r') && !text.contains('\u{7}'));
+        assert!(text.starts_with("ab\ncd "));
+        let wide = "é".repeat(TEXT_CAP);
+        let text = page_text(&wide);
+        assert!(text.len() <= TEXT_CAP && text.len() > TEXT_CAP - 2, "the cut falls on a character");
+        let sent = for_assistant("https://docs.rs/x", "hello");
+        assert_eq!(sent, "Page: https://docs.rs/x\n\nhello\n");
+    }
+
+    #[test]
+    fn a_change_inside_a_build_or_dependency_folder_does_not_reload_a_preview() {
+        assert!(reloads_for(Path::new("C:/work/app/src/main.rs")));
+        assert!(reloads_for(Path::new("C:/work/app/index.html")));
+        assert!(!reloads_for(Path::new("C:/work/app/target/debug/app.exe")));
+        assert!(!reloads_for(Path::new("C:/work/app/node_modules/x/index.js")));
+        assert!(!reloads_for(Path::new("C:/work/app/.git/index")));
     }
 }

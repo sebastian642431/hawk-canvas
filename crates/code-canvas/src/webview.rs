@@ -44,6 +44,7 @@ pub enum WebEvent {
     Address(String),
     Loaded(String),
     Opens(String),
+    Text(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1063,6 +1064,19 @@ mod platform {
             };
         }
 
+        pub fn web_text(&mut self, handle: &str) {
+            let Some(view) = self.views.get(handle) else { return };
+            let (tx, owner) = (self.web_tx.clone(), handle.to_string());
+            let _ = view.web.evaluate_script_with_callback(
+                "document.body ? document.body.innerText : ''",
+                move |json: String| {
+                    let text = serde_json::from_str::<String>(&json).unwrap_or_default();
+                    let _ = tx.send((owner.clone(), WebEvent::Text(crate::web_card::page_text(&text))));
+                    crate::ext::wake_ui();
+                },
+            );
+        }
+
         pub fn take_web(&mut self) -> Vec<(String, WebEvent)> {
             let mut out = Vec::new();
             while let Ok((handle, event)) = self.web_rx.try_recv() {
@@ -1269,6 +1283,7 @@ mod platform {
         }
         pub fn web_load(&mut self, _handle: &str, _url: &str) {}
         pub fn web_go(&mut self, _handle: &str, _go: WebGo) {}
+        pub fn web_text(&mut self, _handle: &str) {}
         pub fn take_web(&mut self) -> Vec<(String, WebEvent)> {
             Vec::new()
         }

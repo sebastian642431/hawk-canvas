@@ -15,7 +15,8 @@ const POLL_BYTES: usize = 1 << 20;
 const POLL_TIME: Duration = Duration::from_millis(4);
 const CURSOR_ASK: &[u8] = b"\x1b[6n";
 const DEVICE_ASKS: [&[u8]; 2] = [b"\x1b[c", b"\x1b[0c"];
-const TAIL: usize = 3;
+const TAIL: usize = 40;
+const LOCAL_HOSTS: [(&[u8], &str); 2] = [(b"http://localhost:", "localhost"), (b"http://127.0.0.1:", "127.0.0.1")];
 pub const GIT_PAGE: &str = "https://git-scm.com/downloads";
 
 pub fn bash() -> Option<PathBuf> {
@@ -210,11 +211,25 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub host: &'static str,
+    pub port: u16,
+}
+
+impl Local {
+    pub fn url(&self) -> String {
+        crate::web_card::local_url(self.host, self.port)
+    }
+}
+
 pub struct Terminal {
     parser: vt100::Parser<Dropped>,
     input: Sender<Vec<u8>>,
     broken: Arc<AtomicBool>,
     tail: Vec<u8>,
+    pub local: Option<Local>,
+    last_heard: Instant,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     heard: Receiver<Vec<u8>>,
@@ -269,6 +284,8 @@ impl Terminal {
             input,
             broken,
             tail: Vec::new(),
+            local: None,
+            last_heard: Instant::now(),
             master: pair.master,
             child,
             heard,
@@ -279,6 +296,10 @@ impl Terminal {
             news: false,
             selection: None,
         })
+    }
+
+    pub fn quiet_for(&self, time: Duration) -> bool {
+        self.last_heard.elapsed() >= time
     }
 
     pub fn shell(&self) -> &Shell {
@@ -340,9 +361,11 @@ impl Terminal {
         let (bottom, alternate) = (self.bottom(), self.screen().alternate_screen());
         let mut tail = std::mem::take(&mut self.tail);
         let mut asked = Vec::new();
+        let mut local = None;
         let more = drain(&self.heard, &mut tail, POLL_BYTES, POLL_TIME, |bytes, asks| {
             self.parser.process(bytes);
             changed = true;
+            local = asks.local.or(local);
             for _ in 0..asks.cursor {
                 let (row, col) = self.parser.screen().cursor_position();
                 asked.push(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
@@ -352,6 +375,12 @@ impl Terminal {
             }
         });
         self.tail = tail;
+        if local.is_some() {
+            self.local = local;
+        }
+        if changed {
+            self.last_heard = Instant::now();
+        }
         for reply in asked {
             self.answer(&reply);
         }
@@ -454,6 +483,14 @@ impl Terminal {
         }
         self.parser.screen_mut().set_scrollback(0);
         self.answer(bytes);
+    }
+
+    pub fn paste(&mut self, text: &str) -> bool {
+        if self.ended || !self.parser.screen().bracketed_paste() {
+            return false;
+        }
+        self.send(&paste_bytes(text));
+        true
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -784,6 +821,39 @@ fn write_all(mut writer: impl Write, typed: Receiver<Vec<u8>>, broken: Arc<Atomi
 struct Asks {
     cursor: usize,
     device: bool,
+    local: Option<Local>,
+}
+
+pub fn paste_bytes(text: &str) -> Vec<u8> {
+    let clean: String = text.chars().filter(|c| !matches!(c, '\u{1b}' | '\r')).collect();
+    let mut bytes = b"\x1b[200~".to_vec();
+    bytes.extend_from_slice(clean.as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~");
+    bytes
+}
+
+fn local_in(tail: &[u8], before: usize) -> Option<Local> {
+    let mut found: Option<(usize, Local)> = None;
+    for (open, host) in LOCAL_HOSTS {
+        for (at, part) in tail.windows(open.len()).enumerate() {
+            if part != open {
+                continue;
+            }
+            let start = at + open.len();
+            let digits = tail[start..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let end = start + digits;
+            if end >= tail.len() || end < before || digits == 0 || digits > 5 {
+                continue;
+            }
+            let port = std::str::from_utf8(&tail[start..end]).ok().and_then(|text| text.parse::<u16>().ok());
+            if let Some(port) = port.filter(|port| *port > 0) {
+                if found.is_none_or(|(was, _)| end > was) {
+                    found = Some((end, Local { host, port }));
+                }
+            }
+        }
+    }
+    found.map(|(_, local)| local)
 }
 
 /// Looks for the questions in `chunk`, also when one began at the end of the one before (`tail`, kept for the next).
@@ -793,7 +863,11 @@ fn asks(tail: &mut Vec<u8>, chunk: &[u8]) -> Asks {
     let seen = |what: &[u8]| {
         tail.windows(what.len()).enumerate().filter(|(at, part)| *part == what && at + what.len() > before).count()
     };
-    let found = Asks { cursor: seen(CURSOR_ASK), device: DEVICE_ASKS.iter().any(|what| seen(what) > 0) };
+    let found = Asks {
+        cursor: seen(CURSOR_ASK),
+        device: DEVICE_ASKS.iter().any(|what| seen(what) > 0),
+        local: local_in(tail, before),
+    };
     let keep = tail.len().saturating_sub(TAIL);
     tail.drain(..keep);
     found
@@ -867,6 +941,52 @@ mod tests {
         let mut device = 0;
         drain(&heard, &mut Vec::new(), 1 << 20, Duration::from_secs(1), |_, asks| device += usize::from(asks.device));
         assert_eq!(device, 1);
+    }
+
+    fn heard_local(chunks: &[&[u8]]) -> Vec<Local> {
+        let mut tail = Vec::new();
+        chunks.iter().filter_map(|chunk| asks(&mut tail, chunk).local).collect()
+    }
+
+    #[test]
+    fn a_localhost_address_is_found_in_one_chunk() {
+        let got = heard_local(&[b"  Local:   http://localhost:5173/\r\n"]);
+        assert_eq!(got, vec![Local { host: "localhost", port: 5173 }]);
+        assert_eq!(got[0].url(), "http://localhost:5173/");
+        let got = heard_local(&[b"listening on http://127.0.0.1:8080 now"]);
+        assert_eq!(got, vec![Local { host: "127.0.0.1", port: 8080 }]);
+    }
+
+    #[test]
+    fn a_localhost_address_split_across_chunks_is_found_once() {
+        let got = heard_local(&[b"ready at http://loc", b"alhost:30", b"00/ done", b" more output"]);
+        assert_eq!(got, vec![Local { host: "localhost", port: 3000 }]);
+    }
+
+    #[test]
+    fn other_addresses_and_unfinished_ports_are_not_found() {
+        assert!(heard_local(&[b"http://example.com:3000/ http://localhost:/ http://localhost:99999 x"]).is_empty());
+        assert!(heard_local(&[b"http://localhost:3000"]).is_empty());
+    }
+
+    #[test]
+    fn a_second_address_printed_later_is_found_too() {
+        let got = heard_local(&[
+            b"http://localhost:3000/
+",
+            b"x",
+            b"http://localhost:3001/
+",
+        ]);
+        assert_eq!(got.iter().map(|l| l.port).collect::<Vec<_>>(), vec![3000, 3001]);
+    }
+
+    #[test]
+    fn a_paste_is_marked_as_pasted_and_never_presses_enter_or_escapes() {
+        let bytes = paste_bytes("a\nb\r\x1b[31mc");
+        assert_eq!(bytes, b"\x1b[200~a\nb[31mc\x1b[201~".to_vec());
+        assert_eq!(bytes.iter().filter(|b| **b == 0x1b).count(), 2);
+        assert!(!bytes.contains(&b'\r'));
     }
 
     #[test]
