@@ -4087,3 +4087,61 @@ Verifier: run workspace fmt/clippy/tests, canvas/search/edit QA (especially spli
 and compare update_bench plus whole-repository zoom-out frame costs before/after.
 Check the last-chunk transient allocation at the dynamic limit. Complete scene pixel
 culling only after coordinating the extra caller/culling regions with the owner.
+
+## W2-I: command lifetime, bounded incoming sharing, relay promotion
+
+Static inspection confirmed cl-robust#7/#9 and cx-robust#7/#9/#10/#11/#14/#16.
+No finding was discarded as false. This patch is partial within the assigned regions.
+
+- The ordinary git read/step runners and interactive rebase now use a deadline-aware
+  process runner. Local commands default to 30 seconds; fetch/pull/push/clone/ls-remote
+  default to 120 seconds. Positive HAWK_GIT_TIMEOUT_SECS and
+  HAWK_GIT_NETWORK_TIMEOUT_SECS environment settings override those defaults.
+  Git commands disable terminal and GCM prompts. The runner drains stdin/stdout/stderr
+  concurrently, limits each output stream to 256 MiB, and includes pipe completion in
+  its deadline. Windows commands start suspended and enter the existing kill-on-close
+  job before resuming. Job-assignment failure terminates/reaps the child and fails the
+  operation. Unix commands use a process group, terminated on runner completion.
+- Commit-message generation uses the same runner, including whole-tree cleanup on
+  timeout and error. Its existing 120-second deadline is retained.
+- git::cancel(root) signals all currently registered runner commands for that root.
+  UI buttons/page-close wiring and persisted timeout settings were not added: those
+  require regions outside W2-I. The cancellation entry point has a temporary
+  dead-code allowance until that integration is authorized. Direct git child paths
+  for blob batches, partial patches, checkout pathspec input, and ignored paths still
+  use their existing waits; their migration requires coordination of additional
+  runner call-site regions (including W1-D's blob/ignored-path regions).
+- Codex records are read through take(LONGEST_LINE + 1). Oversized records are
+  discarded through their newline, including across polls, before parsing resumes.
+- Existing sharing wire limits already reject oversized frames and inflated payloads.
+  Incoming queued messages now reserve a conservative byte charge (eight times their
+  JSON encoding size plus 128 bytes), including metadata. Limits are 64 MiB per peer
+  and 256 MiB across sessions; a single message above its peer budget is rejected.
+  Readers back off when queues are full and fail after 20 seconds without capacity.
+  Charges are released when processed or dropped, including receiver disconnection.
+  Polling handles at most 64 events or 4 milliseconds between events before yielding.
+  A single event can still exceed that time budget, particularly a guest handshake.
+- Relay control writes clone the socket under the room-state lock and write after
+  releasing it. Separate per-room writer guards serialize control lines without
+  making an unresponsive room hold up another room's state operations. Promotion
+  atomically rechecks the active guest limit and explicitly rejects excess waiting
+  guests; clone failures cannot create untracked active links.
+- cx-robust#10 remains open: moving snapshot preparation to a worker requires
+  immutable document storage and supporting edits at mutation sites beyond the
+  listed snapshot/poll regions. Scope expansion was requested but not approved.
+  The synchronous welcome/snapshot implementation is unchanged.
+
+Added tests cover stalled child timeout, cancellation and repository isolation,
+stdin/stdout/stderr completion, prompt guards, bounded records and oversized-record
+continuation across polls, incoming queue accounting and metadata, arithmetic limits,
+and a 33rd guest queued before the first 32 are promoted.
+
+Validation here: direct rustfmt on the five changed Rust files, without recursing
+into child modules, and git diff --check. No Cargo, compilation, test execution,
+app launch, QA, or before/after measurements were performed, as instructed.
+Verifier: run workspace formatting/clippy/tests; exercise git QA only against TEST,
+share QA, a stalled credential helper and a .cmd shim spawning a descendant; verify
+both parent and descendant termination and subsequent git reuse. Stress incoming
+metadata/file floods, a host that stops reading relay control, and concurrent room
+operations. Measure queue memory and polling latency. Snapshot latency and UI
+cancellation remain explicitly incomplete pending the scope decision above.

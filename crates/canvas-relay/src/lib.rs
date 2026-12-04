@@ -491,10 +491,15 @@ fn room_opens(shared: &Arc<Shared>, mut stream: TcpStream, slot: Slot) {
         }
         if said.elapsed() >= ALIVE_EVERY {
             said = Instant::now();
-            let alive = match lock(&shared.state).rooms.get(&room) {
-                Some(open) if same(&open.token, &token) => say(&open.control, "alive").is_ok(),
-                _ => false,
+            let control = {
+                let state = lock(&shared.state);
+                state
+                    .rooms
+                    .get(&room)
+                    .filter(|open| same(&open.token, &token))
+                    .and_then(|open| open.control.try_clone().ok())
             };
+            let alive = control.is_some_and(|control| control_say(&room, &control, "alive").is_ok());
             if !alive {
                 break "it ended";
             }
@@ -506,30 +511,53 @@ fn room_opens(shared: &Arc<Shared>, mut stream: TcpStream, slot: Slot) {
     drop(slot);
 }
 
+fn control_say(room: &str, stream: &TcpStream, text: &str) -> io::Result<()> {
+    type Writers = Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>;
+    static WRITERS: std::sync::OnceLock<Writers> = std::sync::OnceLock::new();
+    let writer = {
+        let mut writers = lock(WRITERS.get_or_init(|| Mutex::new(HashMap::new())));
+        writers.retain(|_, writer| writer.strong_count() > 0);
+        let writer = writers.get(room).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| Arc::new(Mutex::new(())));
+        writers.insert(room.to_string(), Arc::downgrade(&writer));
+        writer
+    };
+    let _writing = lock(&writer);
+    say(stream, text)
+}
+
 fn guest_waits(shared: &Arc<Shared>, stream: TcpStream, slot: Slot, room: &str) {
     let limits = &shared.limits;
     let (paired, wait) = mpsc::channel();
     let mut held = Some((stream, slot));
-    let (knock, refused) = {
+    let (knock, refused, control) = {
         let mut state = lock(&shared.state);
         state.knocks += 1;
         let knock = state.knocks;
-        let refused = match state.rooms.get_mut(room) {
-            None => Some("no room"),
-            Some(open) if open.waiting.len() >= limits.waiting || open.links.len() >= limits.guests => Some("no full"),
-            Some(open) => match say(&open.control, &format!("knock {knock}")) {
-                Err(_) => Some("no room"),
-                Ok(()) => {
+        let (refused, control) = match state.rooms.get_mut(room) {
+            None => (Some("no room"), None),
+            Some(open) if open.waiting.len() >= limits.waiting || open.links.len() >= limits.guests => {
+                (Some("no full"), None)
+            }
+            Some(open) => match open.control.try_clone() {
+                Err(_) => (Some("no room"), None),
+                Ok(control) => {
                     let (stream, slot) = held.take().expect("the guest is still here");
                     open.waiting.insert(knock, Waiting { stream, _slot: slot, paired });
-                    None
+                    (None, Some(control))
                 }
             },
         };
-        (knock, refused)
+        (knock, refused, control)
     };
     if let (Some(why), Some((stream, _))) = (refused, held) {
         let _ = say(&stream, why);
+        return;
+    }
+    if control.is_none_or(|control| control_say(room, &control, &format!("knock {knock}")).is_err()) {
+        let back = lock(&shared.state).rooms.get_mut(room).and_then(|open| open.waiting.remove(&knock));
+        if let Some(waiting) = back {
+            let _ = say(&waiting.stream, "no room");
+        }
         return;
     }
     if wait.recv_timeout(limits.pair_wait).is_ok() {
@@ -542,18 +570,29 @@ fn guest_waits(shared: &Arc<Shared>, stream: TcpStream, slot: Slot, room: &str) 
 }
 
 fn host_takes(shared: &Arc<Shared>, host: TcpStream, slot: Slot, room: &str, token: &str, knock: u64) {
-    let found = {
+    let (found, refused) = {
         let mut state = lock(&shared.state);
         match state.rooms.get_mut(room) {
-            Some(open) if same(&open.token, token) => open.waiting.remove(&knock).map(|waiting| {
-                if let (Ok(guest), Ok(own)) = (waiting.stream.try_clone(), host.try_clone()) {
-                    open.links.insert(knock, [guest, own]);
-                }
-                (waiting, open.links.len())
-            }),
-            _ => None,
+            Some(open) if same(&open.token, token) => match open.waiting.remove(&knock) {
+                Some(waiting) if open.links.len() >= shared.limits.guests => (None, Some(waiting)),
+                Some(waiting) => match (waiting.stream.try_clone(), host.try_clone()) {
+                    (Ok(guest), Ok(own)) => {
+                        open.links.insert(knock, [guest, own]);
+                        (Some((waiting, open.links.len())), None)
+                    }
+                    _ => (None, Some(waiting)),
+                },
+                None => (None, None),
+            },
+            _ => (None, None),
         }
     };
+    if let Some(waiting) = refused {
+        let _ = say(&waiting.stream, "no full");
+        let _ = say(&host, "no full");
+        let _ = waiting.paired.send(());
+        return;
+    }
     let Some((Waiting { stream: guest, _slot: guest_slot, paired }, guests)) = found else {
         let _ = say(&host, "no knock");
         return;
@@ -848,6 +887,29 @@ mod tests {
         stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut byte = [0u8; 1];
         matches!(stream.read(&mut byte), Ok(0) | Err(_))
+    }
+
+    #[test]
+    fn waiting_guests_cannot_exceed_the_active_limit() {
+        let limits = Limits { guests: 32, waiting: 33, per_address: 100, ..Limits::default() };
+        let (relay, address) = started(limits);
+        let (mut control, room, token) = open(&address, WAIT).unwrap();
+        let mut guests = Vec::new();
+        for _ in 0..33 {
+            let mut guest = TcpStream::connect(&address).unwrap();
+            writeln!(guest, "{MAGIC} join {room}").unwrap();
+            guests.push((guest, knock(&mut control)));
+        }
+        let mut hosts = Vec::new();
+        for (guest, pending) in guests.iter_mut().take(32) {
+            hosts.push(take(&address, &room, &token, *pending, WAIT).unwrap());
+            assert_eq!(read_line(guest, Instant::now() + WAIT).unwrap(), "ok");
+        }
+        let (guest, pending) = guests.last_mut().unwrap();
+        assert!(take(&address, &room, &token, *pending, WAIT).is_err());
+        assert_eq!(read_line(guest, Instant::now() + WAIT).unwrap(), "no full");
+        assert_eq!(lock(&relay.shared.state).rooms[&room].links.len(), 32);
+        relay.stop();
     }
 
     #[test]

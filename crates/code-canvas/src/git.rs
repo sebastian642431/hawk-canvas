@@ -816,7 +816,6 @@ fn alone(piece: &Cut, back: bool) -> String {
 }
 
 fn part(root: &Path, path: &str, line: u32, what: Part) -> Result<String, String> {
-    use std::io::Write;
     let place = git(root, &["rev-parse", "--show-cdup", "--show-prefix"]).unwrap_or_default();
     let place = String::from_utf8_lossy(&place).into_owned();
     let mut place = place.lines();
@@ -861,12 +860,7 @@ fn part(root: &Path, path: &str, line: u32, what: Part) -> Result<String, String
     };
     let mut c = command(&top);
     c.args(["apply", "--unidiff-zero", "--whitespace=nowarn"]).args(how).arg("-");
-    c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("git could not be run: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&patch);
-    }
-    let out = child.wait_with_output().map_err(|e| format!("git could not be run: {e}"))?;
+    let out = git_output_with(&mut c, Some(patch.clone())).map_err(|e| format!("git could not be run: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -1154,7 +1148,7 @@ fn interactive_rebase(root: &Path, base: Option<&str>, todo: &str, stash: bool) 
         Some(base) => c.arg(base),
         None => c.arg("--root"),
     };
-    let out = c.stdin(Stdio::null()).output();
+    let out = git_output(c.stdin(Stdio::null()));
     let _ = std::fs::remove_file(&file);
     let out = out.map_err(|e| format!("git could not be run: {e}"))?;
     if out.status.success() {
@@ -1181,7 +1175,7 @@ fn run_steps(root: &Path, steps: &[Vec<String>], may_stop: bool) -> Result<Strin
     let mut said = String::new();
     for args in steps {
         let mut c = command(root);
-        let out = c.args(args).stdin(Stdio::null()).output().map_err(|e| format!("git could not be run: {e}"))?;
+        let out = git_output(c.args(args).stdin(Stdio::null())).map_err(|e| format!("git could not be run: {e}"))?;
         if !out.status.success() {
             return Err(failure(root, &out, may_stop));
         }
@@ -1193,18 +1187,13 @@ fn run_steps(root: &Path, steps: &[Vec<String>], may_stop: bool) -> Result<Strin
 }
 
 fn checkout(root: &Path, from: Option<&str>, paths: &[&str]) -> Result<(), String> {
-    use std::io::Write;
     if paths.is_empty() {
         return Ok(());
     }
     let mut c = command(root);
     c.arg("checkout").args(from).args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
-    c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("git could not be run: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(paths.join("\0").as_bytes());
-    }
-    let out = child.wait_with_output().map_err(|e| format!("git could not be run: {e}"))?;
+    let out = git_output_with(&mut c, Some(paths.join("\0").into_bytes()))
+        .map_err(|e| format!("git could not be run: {e}"))?;
     match out.status.success() {
         true => Ok(()),
         false => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
@@ -1287,9 +1276,8 @@ const MAX_CHANGES: usize = 5000;
 
 fn command(root: &Path) -> Command {
     let mut c = Command::new("git");
-    // Nothing the app runs may open an editor or a pager: an editor is `true` (keep the message git
-    // made), and the rebase that needs a list sets its own sequence editor.
     c.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_EDITOR", "true").env("GIT_SEQUENCE_EDITOR", "true");
+    c.env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never");
     c.env("GIT_PAGER", "cat").arg("-C").arg(root).args(["-c", "core.quotepath=off", "--literal-pathspecs"]);
     #[cfg(windows)]
     {
@@ -1300,8 +1288,240 @@ fn command(root: &Path) -> Command {
     c
 }
 
+type Cancellation = std::sync::Arc<std::sync::atomic::AtomicBool>;
+type Running = std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<std::sync::atomic::AtomicBool>)>>;
+static RUNNING: Running = std::sync::Mutex::new(Vec::new());
+
+#[allow(dead_code)]
+pub fn cancel(root: &Path) {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.retain(|(path, weak)| {
+        let Some(cancelled) = weak.upgrade() else { return false };
+        if path == root {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    });
+}
+
+fn git_timeout(network: bool) -> std::time::Duration {
+    let (key, default) = if network { ("HAWK_GIT_NETWORK_TIMEOUT_SECS", 120) } else { ("HAWK_GIT_TIMEOUT_SECS", 30) };
+    let seconds = std::env::var(key).ok().and_then(|s| s.parse::<u64>().ok()).filter(|n| *n > 0);
+    std::time::Duration::from_secs(seconds.unwrap_or(default))
+}
+
+fn git_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    git_output_with(command, None)
+}
+
+fn git_output_with(command: &mut Command, input: Option<Vec<u8>>) -> std::io::Result<std::process::Output> {
+    let args: Vec<_> = command.get_args().collect();
+    let network = args.iter().any(|arg| ["fetch", "pull", "push", "clone", "ls-remote"].iter().any(|s| *arg == *s));
+    let root = args.windows(2).find(|pair| pair[0] == "-C").map(|pair| std::path::PathBuf::from(pair[1]));
+    let cancelled = Cancellation::default();
+    if let Some(root) = root {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        running.retain(|(_, weak)| weak.strong_count() > 0);
+        running.push((root, std::sync::Arc::downgrade(&cancelled)));
+    }
+    process_output(command, input, git_timeout(network), &cancelled)
+}
+
+pub(crate) fn process_output(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000 | crate::ext::host::job::CREATE_SUSPENDED);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let job = crate::ext::host::job::Job::holding(&child);
+    #[cfg(windows)]
+    if job.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("could not contain the command in a job"));
+    }
+    let (done, results) = std::sync::mpsc::channel();
+    let drain = |pipe: Option<Box<dyn Read + Send>>, done: std::sync::mpsc::Sender<_>, which| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = match pipe {
+                Some(pipe) => pipe.take(256 * 1024 * 1024 + 1).read_to_end(&mut bytes).and_then(|_| {
+                    if bytes.len() > 256 * 1024 * 1024 {
+                        Err(std::io::Error::other("command output exceeded 256 MiB"))
+                    } else {
+                        Ok(bytes)
+                    }
+                }),
+                None => Ok(bytes),
+            };
+            let _ = done.send((which, result));
+        });
+    };
+    drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), done.clone(), 0);
+    drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), done.clone(), 1);
+    let stdin = child.stdin.take();
+    std::thread::spawn(move || {
+        let result = match (stdin, input) {
+            (Some(mut stdin), Some(input)) => stdin.write_all(&input).map(|_| Vec::new()),
+            _ => Ok(Vec::new()),
+        };
+        let _ = done.send((2, result));
+    });
+    let started = Instant::now();
+    let mut status = None;
+    let mut outputs = [None, None, None];
+    let result = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "command cancelled"));
+        }
+        if started.elapsed() >= timeout {
+            break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "command timed out"));
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(found) => status = found,
+                Err(e) => break Err(e),
+            }
+        }
+        match results.recv_timeout(std::time::Duration::from_millis(10)) {
+            Ok((which, Ok(bytes))) => outputs[which] = Some(bytes),
+            Ok((_, Err(e))) => break Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(status) = status {
+            if outputs.iter().all(Option::is_some) {
+                break Ok(std::process::Output {
+                    status,
+                    stdout: outputs[0].take().unwrap_or_default(),
+                    stderr: outputs[1].take().unwrap_or_default(),
+                });
+            }
+        }
+    };
+    drop(job);
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        unsafe { kill(-(child.id() as i32), 9) };
+    }
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    fn sleeper() -> Command {
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("cmd");
+            command.args(["/D", "/C", "ping -n 30 127.0.0.1 >nul"]);
+            command
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            command
+        }
+    }
+
+    #[test]
+    fn a_stalled_command_times_out() {
+        let started = Instant::now();
+        let error = process_output(&mut sleeper(), None, std::time::Duration::from_millis(100), &Default::default())
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_command_can_be_cancelled() {
+        let error = process_output(&mut sleeper(), None, std::time::Duration::from_secs(30), &true.into()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn input_and_both_output_streams_complete() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd");
+            command.args(["/D", "/C", "findstr . & echo warning 1>&2"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "cat; printf warning >&2"]);
+            command
+        };
+        let output = process_output(
+            &mut command,
+            Some(b"request\n".to_vec()),
+            std::time::Duration::from_secs(5),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "request");
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "warning");
+    }
+
+    #[test]
+    fn cancellation_is_scoped_to_the_repository() {
+        let here = Cancellation::default();
+        let elsewhere = Cancellation::default();
+        {
+            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            running.push(("cancel-test-here".into(), std::sync::Arc::downgrade(&here)));
+            running.push(("cancel-test-elsewhere".into(), std::sync::Arc::downgrade(&elsewhere)));
+        }
+        cancel(Path::new("cancel-test-here"));
+        assert!(here.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!elsewhere.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn git_never_prompts() {
+        let command = command(Path::new("."));
+        let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(env.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")), Some(&Some(std::ffi::OsStr::new("0"))));
+        assert_eq!(env.get(std::ffi::OsStr::new("GCM_INTERACTIVE")), Some(&Some(std::ffi::OsStr::new("never"))));
+    }
+}
+
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = command(root).args(args).stdin(Stdio::null()).output().ok()?;
+    let out = match git_output(command(root).args(args).stdin(Stdio::null())) {
+        Ok(out) => out,
+        Err(error) => {
+            log::warn!("git {} could not finish: {error}", args.join(" "));
+            return None;
+        }
+    };
     if !out.status.success() {
         log::debug!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         return None;
