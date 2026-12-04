@@ -3925,3 +3925,11 @@ Configuration carries no comments either; what they said:
   files to the system clipboard to paste in Explorer, arrow keys moving the
   selection, and moving the open editor to the new path (it closes; the file
   keeps its card).
+
+## Watcher and atomic writes (W1-C)
+
+- The watcher settles each path on its own: a path is reported once it has been quiet for 350 ms, or at the latest 2 s after its first event, so a file written all the time (a log) is reported every 2 s and never holds back the others. `busy()` is true only while some path still waits.
+- The notify callback wakes the UI once per `poll` (an `AtomicBool` that `poll` clears), not once per event. Temporary files of `files::write_atomic` (`.<name>.hawk-tmp-<pid>-<n>`) are not queued.
+- At most 20,000 paths wait; more set an overflow flag. The released batch then also lists every watched folder in `git`, and the 20,000 kept paths exceed `ONE_BY_ONE`, so `on_disk_changes` takes its existing rescan route.
+- `files::write_atomic(path, bytes)` resolves symlinks, writes a temporary file beside the target, `sync_all`, renames over it, and refuses a read-only target. `Watcher::write` and the settings writers (prefs, trust, sync, commit_ai, agents faces, account picture, ext defaults/disabled, commit.json) use it.
+- Not changed: `agents.rs` already renames a temporary file for its own config, and the port-marker file written empty at agents.rs:486.

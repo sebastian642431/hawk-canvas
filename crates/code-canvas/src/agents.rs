@@ -575,7 +575,9 @@ impl Agents {
             return;
         }
         let file = crate::session::data_dir().join("faces.json");
-        if let Err(why) = std::fs::write(&file, serde_json::to_string(&self.faces).unwrap_or_default()) {
+        if let Err(why) =
+            crate::files::write_atomic(&file, serde_json::to_string(&self.faces).unwrap_or_default().as_bytes())
+        {
             log::warn!("the faces of the assistants could not be kept: {why}");
         }
     }

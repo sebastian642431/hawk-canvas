@@ -68,7 +68,7 @@ impl Trust {
     fn save(&self) {
         let Some(file) = &self.file else { return };
         let text = serde_json::to_string_pretty(&self.kept).unwrap_or_default();
-        if let Err(why) = std::fs::write(file, text) {
+        if let Err(why) = crate::files::write_atomic(file, text.as_bytes()) {
             log::warn!("which folders are trusted could not be kept: {why}");
         }
     }

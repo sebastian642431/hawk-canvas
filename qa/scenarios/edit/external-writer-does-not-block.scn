@@ -1,0 +1,41 @@
+title: A log file written ten times a second does not hold back another file changed from outside, which is read again within a second
+folders: edit-odd
+limit: 40
+forbid-log: cannot edit
+expect-file: edit-odd/a.txt :: (?-i)\AXfirst of a
+second of a
+appended outside
+\z
+
+wait 3000
+goto a.txt
+wait 800
+edit a.txt 1 1
+touch b.txt log line
+touch a.txt appended outside
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+wait 100
+touch b.txt log line
+mark read-again
+wait 400
+type X
+key save
+wait 600
+quit
