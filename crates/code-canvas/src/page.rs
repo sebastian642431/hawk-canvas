@@ -1895,6 +1895,20 @@ impl Page {
     }
 
     pub fn relayout(&mut self, renderer: &Renderer, device: &wgpu::Device, filters: &RelFilters) {
+        self.laid_again(renderer, device, None, filters);
+    }
+
+    pub fn refilter(&mut self, gpu: &Gpu, filters: &RelFilters) {
+        self.laid_again(gpu.renderer, gpu.device, Some(gpu.queue), filters);
+    }
+
+    fn laid_again(
+        &mut self,
+        renderer: &Renderer,
+        device: &wgpu::Device,
+        queue: Option<&wgpu::Queue>,
+        filters: &RelFilters,
+    ) {
         let filter = self.layout_filter(filters);
         let narrowed_to = filter.only_files.as_ref().map(|set| set.len());
         if self.commit_shown().is_none() && self.only_changed {
@@ -1912,15 +1926,25 @@ impl Page {
         let PageState::Ready(r) = &mut self.state else { return };
         let t = Instant::now();
         let keep = selected.and_then(|n| r.layout.nodes.get(n)).map(|n| n.rel_path.clone());
-        r.layout = Layout::build_filtered(&r.repo, &filter);
-        let scene = SceneData::build(&r.repo, &r.layout);
-        r.gpu = renderer.create_scene(device, &r.repo.name, scene);
+        let alone = queue.and_then(|queue| Some((queue, r.layout.refilter(&r.repo, &filter, None)?)));
+        let how = match alone {
+            Some((queue, from)) => {
+                r.gpu.moved(device, queue, &renderer.origins_layout, &r.repo, &r.layout, &from);
+                "alone"
+            }
+            None => {
+                r.layout = Layout::build_filtered(&r.repo, &filter);
+                let scene = SceneData::build(&r.repo, &r.layout);
+                r.gpu = renderer.create_scene(device, &r.repo.name, scene);
+                "everything"
+            }
+        };
         r.tree_dirty = true;
         self.selected = keep.and_then(|p| r.layout.node_for_path(&r.repo, &p));
         self.hover = None;
         self.hover_cell = None;
         self.curves_dirty = true;
-        log::debug!("relayout: {} nodes in {:.1} ms", r.layout.nodes.len(), t.elapsed().as_secs_f32() * 1000.0);
+        log::debug!("relayout ({how}): {} nodes in {:.1} ms", r.layout.nodes.len(), t.elapsed().as_secs_f32() * 1000.0);
     }
 
     pub fn set_arranged(&mut self, on: bool, renderer: &Renderer, device: &wgpu::Device, filters: &RelFilters) {
@@ -1973,6 +1997,16 @@ impl Page {
         let PageState::Ready(r) = &mut self.state else { return };
         let t = Instant::now();
         let Some(changed) = r.layout.resize_file(&r.repo, &filter, index) else {
+            let keep = self.selected.and_then(|n| r.layout.nodes.get(n)).map(|n| n.rel_path.clone());
+            if let Some(from) = r.layout.refilter(&r.repo, &filter, Some(index)) {
+                r.gpu.moved(gpu.device, gpu.queue, &gpu.renderer.origins_layout, &r.repo, &r.layout, &from);
+                r.tree_dirty = true;
+                self.selected = keep.and_then(|p| r.layout.node_for_path(&r.repo, &p));
+                (self.hover, self.hover_cell) = (None, None);
+                self.curves_dirty = true;
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                return log::info!("updated '{rel_path}' ({why}) with its folders laid out again in {ms:.1} ms");
+            }
             self.relayout(gpu.renderer, gpu.device, filters);
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             return log::info!("updated '{rel_path}' ({why}) with everything laid out again in {ms:.1} ms");

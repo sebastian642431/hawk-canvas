@@ -1092,7 +1092,7 @@ impl App {
 
     fn relayout(&mut self) {
         if let (Some(g), Some(page)) = (self.gfx.as_ref(), self.pages.get_mut(self.active)) {
-            page.relayout(&g.renderer, &g.device, &self.ui.filters);
+            page.refilter(&g.gpu(), &self.ui.filters);
         }
         self.request_redraw();
     }

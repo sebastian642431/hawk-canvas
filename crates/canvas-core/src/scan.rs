@@ -899,24 +899,31 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: Option<Arc<ScanProgress>>
     let load_ms = t_load.elapsed().as_millis();
     let t_tree = Instant::now();
     let mut tree = Dir { name: name.clone(), rel_path: String::new(), ..Default::default() };
+    let mut seat: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (idx, f) in files.iter().enumerate() {
         let mut dir = &mut tree;
-        let mut parts: Vec<&str> = f.rel_path.split('/').collect();
-        parts.pop();
-        let mut rel = String::new();
-        for part in parts {
-            if !rel.is_empty() {
-                rel.push('/');
+        if let Some((dir_path, _)) = f.rel_path.rsplit_once('/') {
+            let mut at = 0;
+            for part in dir_path.split('/') {
+                let rel = &dir_path[..at + part.len()];
+                at += part.len() + 1;
+                let pos = match dir.dirs.last() {
+                    Some(last) if last.name == part => dir.dirs.len() - 1,
+                    _ => match seat.get(rel) {
+                        Some(&p) => p,
+                        None => {
+                            dir.dirs.push(Dir {
+                                name: part.to_string(),
+                                rel_path: rel.to_string(),
+                                ..Default::default()
+                            });
+                            seat.insert(rel.to_string(), dir.dirs.len() - 1);
+                            dir.dirs.len() - 1
+                        }
+                    },
+                };
+                dir = &mut dir.dirs[pos];
             }
-            rel.push_str(part);
-            let pos = match dir.dirs.iter().position(|d| d.name == part) {
-                Some(p) => p,
-                None => {
-                    dir.dirs.push(Dir { name: part.to_string(), rel_path: rel.clone(), ..Default::default() });
-                    dir.dirs.len() - 1
-                }
-            };
-            dir = &mut dir.dirs[pos];
         }
         dir.files.push(idx);
     }

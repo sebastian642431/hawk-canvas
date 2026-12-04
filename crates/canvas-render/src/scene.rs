@@ -461,6 +461,18 @@ impl SceneGpu {
             }
             false => self.free.push(self.slots.remove(file)),
         }
+        self.moved(device, queue, origins_layout, repo, layout, from);
+    }
+
+    pub fn moved(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        origins_layout: &wgpu::BindGroupLayout,
+        repo: &Repo,
+        layout: &Layout,
+        from: &[u32],
+    ) {
         let colors = theme::get();
         let frames: Vec<RectInstance> = layout.nodes.iter().map(|n| frame_of(n, repo, &colors)).collect();
         if (frames.len() * 32) as u64 > self.frames.size() {
