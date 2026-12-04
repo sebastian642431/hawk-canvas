@@ -228,6 +228,7 @@ pub struct Page {
     indexes_round: u32,
     /// The file of the row clicked in Source Control, shown as a diff of that side.
     pub diff_focus: Option<(String, DiffSide)>,
+    pub compare: Option<(String, String)>,
     previewed: Vec<(String, Option<FileChange>)>,
     pub changed_dirs: HashSet<String>,
     pub touched: Vec<Touch>,
@@ -580,6 +581,7 @@ impl Page {
             indexes_asked: HashSet::new(),
             indexes_round: 0,
             diff_focus: None,
+            compare: None,
             previewed: Vec::new(),
             changed_dirs: HashSet::new(),
             touched: Vec::new(),
@@ -816,6 +818,15 @@ impl Page {
         self.diff_stale = true;
     }
 
+    pub fn focus_compare(&mut self, rel_path: &str, disk: String) {
+        self.compare = Some((rel_path.to_string(), disk));
+        if self.editing.as_deref() == Some(rel_path) {
+            self.editing = None;
+        }
+        log::info!("the unsaved text of {rel_path} against the text on disk");
+        self.diff_stale = true;
+    }
+
     /// The side of the diff the card of the file shows, if it shows one.
     pub fn diff_side(&self, rel_path: &str) -> Option<DiffSide> {
         let shown = self.diffs.get(rel_path).filter(|shown| shown.classes.is_none());
@@ -876,7 +887,7 @@ impl Page {
         if self.showing.as_ref().is_some_and(|showing| showing.loading) {
             return false;
         }
-        let quiet = self.diff_focus.is_none() && self.showing.is_none();
+        let quiet = self.diff_focus.is_none() && self.compare.is_none() && self.showing.is_none();
         if !self.diff.on && !self.classes && self.diffs.is_empty() && !self.showing_changed && quiet {
             self.diff_stale = false;
         }
@@ -903,8 +914,13 @@ impl Page {
         if gone {
             self.diff_focus = None;
         }
+        let compared_gone =
+            self.compare.as_ref().is_some_and(|(path, _)| !self.editors.get(path).is_some_and(|editor| editor.dirty));
+        if compared_gone {
+            self.compare = None;
+        }
         let focused = |c: &&FileChange| self.diff_focus.as_ref().is_some_and(|(path, _)| *path == c.path);
-        let wanted: Vec<String> = match (self.commit_shown(), &self.git) {
+        let mut wanted: Vec<String> = match (self.commit_shown(), &self.git) {
             (Some(showing), _) => showing
                 .files
                 .iter()
@@ -929,10 +945,18 @@ impl Page {
                 .collect(),
             _ => Vec::new(),
         };
+        let compared = self.compare.as_ref().map(|(path, _)| path.clone());
+        if let Some(path) = &compared {
+            if self.commit_shown().is_none() && !wanted.contains(path) {
+                wanted.push(path.clone());
+            }
+        }
         if self.commit_shown().is_none() {
             let unknown = |texts: &HashMap<String, Option<String>>, index: bool| -> Vec<String> {
                 let needs = |side: DiffSide| if index { side.uses_index() } else { side.uses_head() };
-                let wanted = wanted.iter().filter(|path| needs(self.side_for(path)) && !texts.contains_key(*path));
+                let wanted = wanted.iter().filter(|path| {
+                    needs(self.side_for(path)) && !texts.contains_key(*path) && compared.as_ref() != Some(*path)
+                });
                 wanted.cloned().collect()
             };
             let (heads, indexes) = (unknown(&self.heads, false), unknown(&self.indexes, true));
@@ -992,7 +1016,9 @@ impl Page {
                 Some(_) => DiffSide::All,
                 None => sides.get(rel.as_str()).copied().unwrap_or(DiffSide::All),
             };
+            let against_disk = self.compare.as_ref().filter(|(path, _)| path == rel).map(|(_, disk)| disk.as_str());
             let (old, new): (&str, &str) = match &committed {
+                _ if against_disk.is_some() => (against_disk.unwrap_or(""), text.as_str()),
                 Some(files) => {
                     let Some(file) = files.get(rel.as_str()) else { continue };
                     (file.before.as_deref().unwrap_or(""), file.after.as_deref().unwrap_or(""))
@@ -1031,7 +1057,7 @@ impl Page {
                     };
                     r.repo.files[index].numbers = Some(rows.iter().map(numbered).collect());
                     let plain = canvas_core::scan::normalise(&text).0;
-                    let other = committed.is_some() || side == DiffSide::Staged;
+                    let other = committed.is_some() || side == DiffSide::Staged || against_disk.is_some();
                     let committed = other.then(|| canvas_core::scan::normalise(new).0);
                     let folded = rows.iter().any(|row| row.kind == crate::git::RowKind::Gap);
                     let shown = Diffed { stamp, rows, lines, plain, committed, symbols, folded, side, classes: None };

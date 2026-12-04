@@ -643,6 +643,9 @@ impl Editor {
         }
         let theirs = TextOp::between(&self.on_disk, disk);
         let mine = TextOp::between(&self.on_disk, &self.display_source());
+        if mine.same_lines_as(&theirs, &self.on_disk) {
+            return None;
+        }
         let (theirs, _) = TextOp::transform(&theirs, &mine)?;
         let lines = self.apply_remote(&theirs)?;
         self.on_disk = disk.to_string();
@@ -1570,6 +1573,10 @@ impl Editor {
         }
     }
 
+    pub fn base_stamp(&self) -> u64 {
+        crate::backup::stamp(&self.on_disk)
+    }
+
     pub fn read_as(&self, disk: &str) -> bool {
         self.on_disk == disk
     }
@@ -1685,6 +1692,21 @@ mod tests {
         assert!(e.dirty && e.read_as("one mine\ntwo"), "what is on disk is known, what was typed is still to save");
         e.written_as(false);
         assert!(!e.dirty);
+    }
+
+    #[test]
+    fn what_another_program_wrote_on_the_same_line_is_a_conflict_and_elsewhere_joins() {
+        let mut e = Editor::open("a.txt".into(), "first of a\nsecond of a\nthird of a\n");
+        at(&mut e, 0, 0);
+        e.insert("MINE");
+        assert_eq!(e.take_in("theirs replaced the first line\nsecond of a\nthird of a\n"), None);
+        assert_eq!(e.display_source(), "MINEfirst of a\nsecond of a\nthird of a");
+        assert!(e.take_in("first of a\nsecond of a\nthird of THEIRS\n").is_some());
+        assert_eq!(
+            e.display_source(),
+            "MINEfirst of a\nsecond of a\nthird of THEIRS
+"
+        );
     }
 
     #[test]

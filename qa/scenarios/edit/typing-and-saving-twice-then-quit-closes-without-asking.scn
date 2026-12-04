@@ -1,4 +1,4 @@
-title: Cancel on the closing question keeps the app open and usable: more typing, a save, and then it closes without asking
+title: Typing, saving, typing more and saving again keeps working, and quitting with everything saved closes without asking
 folders: edit-odd
 limit: 40
 forbid-log: cannot edit
@@ -11,15 +11,13 @@ goto a.txt
 wait 800
 edit a.txt 1 1
 type ONE
-quit
-wait 1000
-answer Cancel
+key save
 wait 600
-mark after-cancel
+mark after-first-save
 wait 400
 type TWO
 wait 300
-mark typed-after-cancel
+mark typed-after-save
 wait 400
 key save
 wait 600

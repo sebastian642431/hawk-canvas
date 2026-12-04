@@ -1,4 +1,4 @@
-title: Undoing past a save leaves the file unsaved (quit asks), and redo back to the saved text makes it clean again
+title: Undoing past a save leaves the file unsaved (quitting keeps it as a backup without asking), and redo back to the saved text makes it clean again
 prefs: {"autosave": false}
 folders: plain
 limit: 40
@@ -17,12 +17,8 @@ wait 600
 key undo
 wait 300
 mark undone-past-save
-wait 400
-quit
-wait 800
-mark asked
-wait 400
-answer Cancel
+wait 2600
+mark kept-as-backup
 wait 400
 key redo
 wait 300

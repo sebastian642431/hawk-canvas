@@ -21,6 +21,7 @@ pub struct Session {
     /// The files open in tabs above the canvas, and which of them is in front (none: the canvas).
     pub tabs: Vec<PathBuf>,
     pub tab: Option<usize>,
+    pub recent: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -39,6 +40,14 @@ pub struct PageSession {
     pub hidden: Vec<String>,
     pub tree_open: Vec<String>,
     pub arranged: bool,
+}
+
+pub const RECENT_FOLDERS: usize = 10;
+
+pub fn remember_recent(recent: &mut Vec<PathBuf>, path: &Path) {
+    recent.retain(|known| known != path);
+    recent.insert(0, path.to_path_buf());
+    recent.truncate(RECENT_FOLDERS);
 }
 
 pub fn data_dir() -> PathBuf {
@@ -129,5 +138,21 @@ mod tests {
         assert_eq!((back.tabs, back.tab), (session.tabs, Some(1)));
         let old: Session = serde_json::from_str(r#"{"pages": [], "active": 0}"#).unwrap();
         assert!(old.tabs.is_empty() && old.tab.is_none());
+    }
+
+    #[test]
+    fn recent_folders_keep_the_last_ten_newest_first_without_repeats() {
+        let mut recent = Vec::new();
+        for n in 0..12 {
+            remember_recent(&mut recent, Path::new(&format!("/r/{n}")));
+        }
+        assert_eq!(recent.len(), RECENT_FOLDERS);
+        assert_eq!(recent[0], PathBuf::from("/r/11"));
+        remember_recent(&mut recent, Path::new("/r/5"));
+        assert_eq!(recent[0], PathBuf::from("/r/5"));
+        assert_eq!(recent.iter().filter(|p| **p == Path::new("/r/5")).count(), 1);
+        assert_eq!(recent.len(), RECENT_FOLDERS);
+        let old: Session = serde_json::from_str(r#"{"pages": []}"#).unwrap();
+        assert!(old.recent.is_empty());
     }
 }

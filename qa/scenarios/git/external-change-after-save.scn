@@ -28,5 +28,4 @@ key save
 wait 1200
 quit
 wait 1000
-answer Close without saving
 wait 800

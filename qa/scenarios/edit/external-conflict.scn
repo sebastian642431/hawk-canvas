@@ -1,0 +1,24 @@
+title: Another program rewrites the very line that has unsaved text, with ordinary text; the app asks Keep mine, Take disk or Compare, and Take disk drops the unsaved text
+folders: edit-odd
+limit: 50
+forbid-log: cannot edit
+forbid-log: script: ignoring
+forbid-log: nothing offers
+expect-log: a\.txt was changed by another program: Keep mine, Take disk or Compare
+expect-log: script: Answer\("Take disk"\)
+
+wait 3000
+goto a.txt
+wait 800
+edit a.txt 1 1
+type MINE
+wait 600
+rewrite a.txt first line from another program\nsecond of a
+wait 2500
+mark asked
+wait 400
+answer Take disk
+wait 1500
+mark took-disk
+wait 400
+quit

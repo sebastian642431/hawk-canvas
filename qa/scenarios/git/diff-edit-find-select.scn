@@ -51,5 +51,4 @@ mark 8-off
 wait 500
 quit
 wait 1000
-answer Close without saving
 wait 800
