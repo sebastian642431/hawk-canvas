@@ -270,13 +270,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&to);
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("code-canvas-atomic-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn write_atomic_replaces_the_content_and_leaves_no_temporary_file() {
         let dir = scratch("replace");
