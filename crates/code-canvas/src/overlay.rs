@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use canvas_core::deps::Edge;
 use canvas_core::layout::{rest_of_line, LineCut, NodeKind, RestOfLine, CARD_PAD, DIR_HEADER, FILE_LABEL_H, NONE};
@@ -252,6 +252,7 @@ impl DepPen<'_> {
 }
 
 pub fn build_curves(page: &mut Page, filters: &RelFilters, deps: &DepFilters, scale: f32) -> Vec<CurveVertex> {
+    RELATION_INDEX.with(|cached| cached.borrow_mut().update(page));
     let mut out = Vec::new();
     page.dep_marks.clear();
     page.dep_zoom = None;
@@ -333,29 +334,171 @@ fn site_rects(layout: &Layout, site: &Site) -> Vec<Rect> {
     }
 }
 
-fn fitted(text: &mut TextLayer, name: &str, end: &str, size: f32, bold: bool, room: f32) -> String {
+fn fit_label(name: &str, end: &str, room: f32, mut measure: impl FnMut(&str) -> f32) -> String {
     let whole = format!("{name}{end}");
-    let count = name.chars().count();
-    if (count + end.chars().count()) as f32 * size <= room {
+    if measure(&whole) <= room {
         return whole;
     }
-    let wide = text.measure(&whole, size, bold);
-    if wide <= room {
-        return whole;
-    }
-    let mut keep = ((count as f32 * room / wide) as usize).min(count.saturating_sub(1));
-    loop {
-        let cut: String = name.chars().take(keep).chain("…".chars()).chain(end.chars()).collect();
-        if keep == 0 || text.measure(&cut, size, bold) <= room {
-            return cut;
+    let boundaries: Vec<usize> = name.char_indices().map(|(at, _)| at).chain(std::iter::once(name.len())).collect();
+    let candidate = |keep: usize| format!("{}\u{2026}{end}", &name[..boundaries[keep]]);
+    let (mut low, mut high) = (0, boundaries.len().saturating_sub(1));
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if measure(&candidate(mid)) <= room {
+            low = mid;
+        } else {
+            high = mid - 1;
         }
-        keep -= 1;
+    }
+    candidate(low)
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct FitKey {
+    name: String,
+    end: String,
+    size: u32,
+    room: u32,
+    bold: bool,
+}
+
+#[derive(Default)]
+struct FitCache {
+    clock: u64,
+    entries: HashMap<FitKey, (String, u64)>,
+}
+
+impl FitCache {
+    fn get_or_insert(&mut self, key: FitKey, make: impl FnOnce() -> String) -> String {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((value, used)) = self.entries.get_mut(&key) {
+            *used = self.clock;
+            return value.clone();
+        }
+        let value = make();
+        if self.entries.len() >= 512 {
+            if let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| key.clone()) {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (value.clone(), self.clock));
+        value
+    }
+}
+
+fn fitted(text: &mut TextLayer, name: &str, end: &str, size: f32, bold: bool, room: f32) -> String {
+    let key = FitKey { name: name.to_string(), end: end.to_string(), size: size.to_bits(), room: room.to_bits(), bold };
+    FIT_CACHE.with(|cached| {
+        cached.borrow_mut().get_or_insert(key, || fit_label(name, end, room, |label| text.measure(label, size, bold)))
+    })
+}
+
+fn visible_files<'a>(layout: &'a Layout, world: &Rect) -> Vec<(usize, &'a canvas_core::Node)> {
+    let mut files = Vec::new();
+    layout.visit_visible(world, |index, node| {
+        if let NodeKind::File(file) = node.kind {
+            files.push((file, index));
+        }
+        true
+    });
+    files.into_iter().map(|(file, index)| (file, &layout.nodes[index])).collect()
+}
+
+#[derive(Default)]
+struct CommitIndex {
+    key: Option<(u32, String, usize)>,
+    files: HashMap<String, Change>,
+}
+
+impl CommitIndex {
+    fn update(&mut self, page: u32, hash: &str, files: &[crate::git::CommitFile]) {
+        if self.key.as_ref().is_some_and(|(id, old, count)| *id == page && old == hash && *count == files.len()) {
+            return;
+        }
+        self.files = files.iter().map(|file| (file.path.clone(), file.change)).collect();
+        self.key = Some((page, hash.to_string(), files.len()));
+    }
+}
+
+#[derive(Default)]
+struct RelationIndex {
+    page: Option<u32>,
+    selections: Vec<HashMap<u32, Vec<usize>>>,
+}
+
+impl RelationIndex {
+    fn update(&mut self, page: &Page) {
+        self.page = Some(page.id);
+        self.selections = page
+            .selections
+            .iter()
+            .map(|sel| {
+                let mut nodes: HashMap<u32, Vec<usize>> = HashMap::new();
+                if let Some(ready) = page.ready() {
+                    for (file, indices) in relation_files(&sel.rel.items) {
+                        if let Some(&node) = ready.layout.file_anchor.get(file as usize).filter(|&&node| node != NONE) {
+                            nodes.entry(node).or_default().extend(indices);
+                        }
+                    }
+                }
+                nodes
+            })
+            .collect();
+    }
+}
+
+fn relation_files(items: &[canvas_core::Relation]) -> HashMap<u32, Vec<usize>> {
+    let mut files: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, rel) in items.iter().enumerate() {
+        files.entry(rel.from.file).or_default().push(index);
+        if let Some(other) = rel.other.filter(|other| other.file != rel.from.file) {
+            files.entry(other.file).or_default().push(index);
+        }
+    }
+    files
+}
+
+thread_local! {
+    static FIT_CACHE: std::cell::RefCell<FitCache> = std::cell::RefCell::new(FitCache::default());
+    static COMMIT_INDEX: std::cell::RefCell<CommitIndex> = std::cell::RefCell::new(CommitIndex::default());
+    static RELATION_INDEX: std::cell::RefCell<RelationIndex> = std::cell::RefCell::new(RelationIndex::default());
+}
+
+struct CollisionGrid {
+    cell: f32,
+    cells: HashMap<(i32, i32), Vec<Rect>>,
+}
+
+impl CollisionGrid {
+    fn new(cell: f32) -> Self {
+        Self { cell: cell.max(1.0), cells: HashMap::new() }
+    }
+
+    fn insert(&mut self, rect: Rect) -> bool {
+        let left = (rect.x / self.cell).floor() as i32;
+        let right = (rect.right() / self.cell).floor() as i32;
+        let top = (rect.y / self.cell).floor() as i32;
+        let bottom = (rect.bottom() / self.cell).floor() as i32;
+        for y in top..=bottom {
+            for x in left..=right {
+                if self.cells.get(&(x, y)).is_some_and(|items| items.iter().any(|other| other.intersects(&rect))) {
+                    return false;
+                }
+            }
+        }
+        for y in top..=bottom {
+            for x in left..=right {
+                self.cells.entry((x, y)).or_default().push(rect);
+            }
+        }
+        true
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn selection_overlay(
     sel: &Selection,
+    relations: impl Iterator<Item = usize>,
     repo: &Repo,
     layout: &Layout,
     filters: &RelFilters,
@@ -388,7 +531,8 @@ fn selection_overlay(
         seen_chips.insert((def.file, def.line));
     }
 
-    for rel in &sel.rel.items {
+    for index in relations {
+        let rel = &sel.rel.items[index];
         if !filters.enabled[rel.kind.index()] {
             continue;
         }
@@ -492,21 +636,20 @@ fn code_lenses(
     let bar = " | ";
     let bar_w = text.measure(bar, size, false);
     let mut drawn = 0usize;
-    for (rel, found) in ext.lenses_under(&page.root) {
-        let Some(fi) = repo.file_index(rel) else { continue };
-        let Some(n) = layout.file_node.get(fi).filter(|&&n| n != NONE).map(|&n| &layout.nodes[n as usize]) else {
-            continue;
-        };
-        if !n.rect.intersects(world) || found.items.is_empty() {
-            continue;
-        }
+    for (fi, n) in visible_files(layout, world) {
+        let rel = n.rel_path.as_str();
+        let Some(found) = ext.file_lenses(&page.root.join(rel)) else { continue };
         let f = &repo.files[fi];
         let rows = page.diffs.get(rel);
-        let mut lines: std::collections::BTreeMap<u32, Vec<&crate::ext::views::Lens>> = Default::default();
-        for lens in &found.items {
-            lines.entry(lens.line).or_default().push(lens);
-        }
-        for (line, mut lenses) in lines {
+        let visible = n.visible_lines(&world.expand(LINE_H * 2.0), f.line_count());
+        let groups = visible.iter().flat_map(|(_, rows_visible)| {
+            let start = found.lines.partition_point(|(line, _)| row_of(rows, *line) < rows_visible.start as u32);
+            let end = found.lines.partition_point(|(line, _)| row_of(rows, *line) < rows_visible.end as u32);
+            &found.lines[start..end]
+        });
+        for (line, range) in groups {
+            let line = *line;
+            let lenses = &found.items[range.clone()];
             let row = row_of(rows, line);
             if row as usize >= f.line_count() || drawn >= MAX_LENS_LINES || folded_away(rows, line) {
                 continue;
@@ -515,7 +658,6 @@ fn code_lenses(
                 continue;
             }
             drawn += 1;
-            lenses.sort_by_key(|l| l.col);
             let titles: Vec<String> = lenses.iter().map(|l| crate::ext::views::plain_title(&l.title)).collect();
             let width: f32 =
                 titles.iter().map(|t| text.measure(t, size, false)).sum::<f32>() + bar_w * (titles.len() - 1) as f32;
@@ -657,15 +799,8 @@ pub fn build(
     world.h = area.h / z;
 
     let mut captions: Vec<Rect> = Vec::new();
-    let mut placed: Vec<Rect> = Vec::new();
-    let free = |r: Rect, placed: &mut Vec<Rect>| {
-        if placed.iter().any(|p| p.intersects(&r)) {
-            false
-        } else {
-            placed.push(r);
-            true
-        }
-    };
+    let mut placed = CollisionGrid::new(26.0 * s);
+    let free = |rect, placed: &mut CollisionGrid| placed.insert(rect);
     layout.visit_visible(&world, |_, n| {
         let tl = view.to_screen([n.rect.x, n.rect.y]);
         let w_px = n.rect.w * z;
@@ -979,25 +1114,29 @@ pub fn build(
     }
 
     {
-        type Hunks<'a> = &'a [crate::git::Hunk];
-        let marked: Vec<(&str, Change, Hunks<'_>, Hunks<'_>)> = match (page.commit_shown(), &page.git) {
-            (Some(showing), _) => {
-                showing.files.iter().map(|file| (file.path.as_str(), file.change, &[][..], &[][..])).collect()
-            }
-            (None, Some(git)) => {
-                let some = git.changes.iter().take(MAX_MARKERS);
-                some.map(|c| (c.path.as_str(), c.change, &c.staged_hunks[..], &c.hunks[..])).collect()
-            }
-            _ => Vec::new(),
-        };
-        for (path, kind_of_change, staged_hunks, hunks) in marked {
-            let Some(fi) = repo.file_index(path) else { continue };
-            let Some(n) = layout.file_node.get(fi).filter(|&&n| n != NONE).map(|&n| &layout.nodes[n as usize]) else {
-                continue;
+        let visible = visible_files(layout, &world);
+        let committed = COMMIT_INDEX.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            let Some(showing) = page.commit_shown() else {
+                *cached = CommitIndex::default();
+                return Vec::new();
             };
-            if !n.rect.intersects(&world) {
-                continue;
+            cached.update(page.id, &showing.commit.hash, &showing.files);
+            visible.iter().map(|(_, n)| cached.files.get(&n.rel_path).copied()).collect::<Vec<_>>()
+        });
+        let mut change_marks = 0usize;
+        for (at, (fi, n)) in visible.into_iter().enumerate() {
+            if change_marks >= MAX_MARKERS {
+                break;
             }
+            let path = n.rel_path.as_str();
+            let (kind_of_change, staged_hunks, hunks) = if page.commit_shown().is_some() {
+                let Some(change) = committed[at] else { continue };
+                (change, &[][..], &[][..])
+            } else {
+                let Some(change) = page.git.as_ref().and_then(|git| git.change(path)) else { continue };
+                (change.change, change.staged_hunks.as_slice(), change.hunks.as_slice())
+            };
             let color = match kind_of_change {
                 Change::Added | Change::Untracked => theme::get().git_added,
                 Change::Deleted | Change::Conflicted => theme::get().git_removed,
@@ -1010,6 +1149,7 @@ pub fn build(
                 true => Rect::new(n.rect.x, n.rect.y, n.rect.w, (2.0 * s / z).min(CARD_PAD * 0.5)),
                 false => Rect::new(n.rect.x - strip, n.rect.y, strip, n.rect.h),
             };
+            change_marks += 1;
             out.over.push(RectInstance::new(mark, color, 0, 0.0, 0.0));
             if !readable {
                 let side = 7.0 * s / z;
@@ -1129,14 +1269,13 @@ pub fn build(
     }
 
     let mut marked = 0usize;
-    for (rel, found) in ext.diagnostics_under(&page.root) {
-        let Some(fi) = repo.file_index(rel) else { continue };
-        let Some(n) = layout.file_node.get(fi).filter(|&&n| n != NONE).map(|&n| &layout.nodes[n as usize]) else {
-            continue;
-        };
-        if !n.rect.intersects(&world) || marked >= MAX_MARKERS {
-            continue;
+    for (fi, n) in visible_files(layout, &world) {
+        if marked >= MAX_MARKERS {
+            break;
         }
+        let rel = n.rel_path.as_str();
+        let key = crate::ext::path_key(&page.root.join(rel).to_string_lossy());
+        let Some(found) = ext.diagnostics.get(&key) else { continue };
         marked += 1;
         let worst = found.items.iter().map(|d| d.severity).min().unwrap_or(Severity::Hint);
         let color = severity_color(worst);
@@ -1171,14 +1310,14 @@ pub fn build(
     if z * LINE_H >= 6.5 {
         let size = (z * LINE_H * 0.8).round();
         let mut drawn = 0usize;
-        for (rel, found) in ext.decorations_under(&page.root) {
-            let Some(fi) = repo.file_index(rel) else { continue };
-            let Some(n) = layout.file_node.get(fi).filter(|&&n| n != NONE).map(|&n| &layout.nodes[n as usize]) else {
-                continue;
-            };
-            if !n.rect.intersects(&world) {
-                continue;
+        for (fi, n, found) in visible_files(layout, &world)
+            .into_iter()
+            .flat_map(|(fi, n)| ext.decorations_for(&page.root.join(&n.rel_path)).map(move |found| (fi, n, found)))
+        {
+            if drawn >= MAX_DECORATIONS {
+                break;
             }
+            let rel = n.rel_path.as_str();
             let f = &repo.files[fi];
             let mut next_col: std::collections::HashMap<u32, u32> = Default::default();
             let mut types: Vec<_> = found.by_type.iter().collect();
@@ -1187,6 +1326,9 @@ pub fn build(
             for (kind, d) in types.into_iter().flat_map(|(kind, items)| items.iter().map(move |d| (kind, d))) {
                 let line = row_of(rows, d.line);
                 if line as usize >= f.line_count() || drawn >= MAX_DECORATIONS || folded_away(rows, d.line) {
+                    continue;
+                }
+                if !n.line_rects(line..line + 1).iter().any(|rect| rect.intersects(&world.expand(400.0 / z))) {
                     continue;
                 }
                 let len = f.line(line as usize).chars().count() as u32;
@@ -1248,9 +1390,35 @@ pub fn build(
     let mut chips: Vec<Chip> = Vec::new();
     let mut seen_bodies = HashSet::new();
     let mut seen_chips = HashSet::new();
-    for sel in &page.selections {
-        selection_overlay(sel, repo, layout, filters, &world, &mut out, &mut chips, &mut seen_bodies, &mut seen_chips);
-    }
+    RELATION_INDEX.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if page.curves_dirty || cached.page != Some(page.id) || cached.selections.len() != page.selections.len() {
+            cached.update(page);
+        }
+        let mut visible = Vec::new();
+        layout.visit_visible(&world, |index, _| {
+            visible.push(index as u32);
+            true
+        });
+        for (sel, files) in page.selections.iter().zip(&cached.selections) {
+            let mut indices: Vec<usize> =
+                visible.iter().filter_map(|node| files.get(node)).flatten().copied().collect();
+            indices.sort_unstable();
+            indices.dedup();
+            selection_overlay(
+                sel,
+                indices.into_iter(),
+                repo,
+                layout,
+                filters,
+                &world,
+                &mut out,
+                &mut chips,
+                &mut seen_bodies,
+                &mut seen_chips,
+            );
+        }
+    });
 
     if let Some((file, line, _)) = page.hover_cell {
         if z * LINE_H >= SYMBOL_HOVER_MIN_PX {
@@ -1265,7 +1433,7 @@ pub fn build(
 
     let size = (11.0 * s).round();
     let h = (size * 1.3).ceil() + 5.0 * s;
-    let mut placed: Vec<Rect> = Vec::new();
+    let mut placed = CollisionGrid::new(h);
     for chip in chips {
         if out.chips.len() >= MAX_CHIPS {
             break;
@@ -1280,10 +1448,9 @@ pub fn build(
             let (above, below) = (caption.y - h - 2.0 * s, caption.bottom() + 2.0 * s);
             rect.y = if rect.y - above <= below - rect.y { above } else { below };
         }
-        if placed.iter().any(|q| q.intersects(&rect)) {
+        if !placed.insert(rect) {
             continue;
         }
-        placed.push(rect);
         out.chips.push(RectInstance::new(
             rect,
             theme::get().chip_fill,
@@ -1317,10 +1484,9 @@ pub fn build(
         let label = mark.count.to_string();
         let w = text.measure(&label, size, false) + 10.0 * s;
         let rect = Rect::new(p[0] - w * 0.5, p[1] - h * 0.5, w, h);
-        if placed.iter().any(|q| q.intersects(&rect)) {
+        if !placed.insert(rect) {
             continue;
         }
-        placed.push(rect);
         out.chips.push(RectInstance::new(rect, theme::get().chip_fill, mark.color, h * 0.5, 1.0));
         out.chip_labels.push(OwnedLabel {
             left: rect.x + 5.0 * s,
@@ -1352,6 +1518,96 @@ fn selected_visible_lines(first: usize, last: usize, visible: std::ops::Range<us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collision_grid_matches_linear_placement() {
+        let mut grid = CollisionGrid::new(19.0);
+        let mut linear: Vec<Rect> = Vec::new();
+        let mut seed = 42u32;
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = (seed % 1600) as f32 - 800.0;
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let y = (seed % 1000) as f32 - 500.0;
+            let rect = Rect::new(x, y, (seed % 180 + 1) as f32, (seed % 40 + 1) as f32);
+            let expected = !linear.iter().any(|other| other.intersects(&rect));
+            assert_eq!(grid.insert(rect), expected);
+            if expected {
+                linear.push(rect);
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_labels_keep_unicode_boundaries_and_use_logarithmic_probes() {
+        let measure = |text: &str| text.chars().count() as f32;
+        assert_eq!(fit_label("abc", "/", 4.0, measure), "abc/");
+        assert_eq!(fit_label("\u{1f980}\u{e9}abcdef", "/", 5.0, measure), "\u{1f980}\u{e9}a\u{2026}/");
+        assert_eq!(fit_label("abcdef", "/", 0.0, measure), "\u{2026}/");
+        let mut probes = 0;
+        let fitted = fit_label(&"a".repeat(100_000), "/", 20.0, |text| {
+            probes += 1;
+            measure(text)
+        });
+        assert_eq!(fitted.chars().count(), 20);
+        assert!(probes <= 19);
+    }
+
+    #[test]
+    fn fitted_cache_reuses_and_evicts_least_recently_used_results() {
+        let mut cache = FitCache::default();
+        let key =
+            |index: usize| FitKey { name: index.to_string(), end: String::new(), size: 12, room: 40, bold: false };
+        for index in 0..512 {
+            cache.get_or_insert(key(index), || index.to_string());
+        }
+        assert_eq!(cache.get_or_insert(key(0), || panic!("cache miss")), "0");
+        cache.get_or_insert(key(512), || "new".to_string());
+        assert!(cache.entries.contains_key(&key(0)));
+        assert!(!cache.entries.contains_key(&key(1)));
+        assert_eq!(cache.entries.len(), 512);
+    }
+
+    #[test]
+    fn relation_index_includes_both_marker_and_body_files_without_duplicates() {
+        let site = |file| Site { file, line: 0, col: 0, len: 1 };
+        let items = [
+            canvas_core::Relation {
+                kind: RelKind::Reference,
+                from: site(1),
+                to: site(0),
+                other: Some(SymRef { file: 2, index: 0 }),
+            },
+            canvas_core::Relation {
+                kind: RelKind::Reference,
+                from: site(1),
+                to: site(0),
+                other: Some(SymRef { file: 1, index: 0 }),
+            },
+        ];
+        let files = relation_files(&items);
+        assert_eq!(files[&1], vec![0, 1]);
+        assert_eq!(files[&2], vec![0]);
+        assert!(!files.contains_key(&0));
+        let replacement = relation_files(&items[1..]);
+        assert!(!replacement.contains_key(&2));
+    }
+
+    #[test]
+    fn commit_index_refreshes_on_load_commit_change_and_page_switch() {
+        let mut cache = CommitIndex::default();
+        let files =
+            [crate::git::CommitFile { path: "src/a.rs".into(), change: Change::Modified, before: None, after: None }];
+        cache.update(1, "abc", &[]);
+        cache.update(1, "abc", &files);
+        assert_eq!(cache.files.get("src/a.rs"), Some(&Change::Modified));
+        cache.update(1, "def", &[]);
+        assert!(cache.files.is_empty());
+        cache.update(2, "abc", &files);
+        assert_eq!(cache.files.len(), 1);
+        cache.update(3, "abc", &[]);
+        assert!(cache.files.is_empty());
+    }
 
     #[test]
     fn labels_prune_at_the_same_width_at_each_scale() {
