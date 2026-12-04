@@ -4,6 +4,7 @@
 
 mod account;
 mod agents;
+mod analyser;
 mod app;
 mod bench;
 mod branch_switch;

@@ -775,7 +775,8 @@ tokens, 12-byte file-relative instances) is in "Rendering" in
 - `EVICT_AFTER` = 300 frames an unused cache entry survives.
 - `TextLayer::clear` exists for theme changes: colours are part of the shaped
   text. `TextLayer::drop_page` forgets a page's chunks; the app calls it when a
-  page closes and before it shows new contents of a file.
+  page closes. `drop_file` and `drop_file_chunks` forget one file's chunks (and its
+  line numbers), so an edit or a save does not shape the other files again.
 - `CodeStrip` (the rest of a long line) draws the chunk the canvas already shaped
   once more per row, at the same zoom, with the row as its bounds: the glyphs
   and colours are the canvas's own. It goes with the interface text, after the
@@ -2105,10 +2106,17 @@ app's own tokenizer does not know (`Lang::Plain`), or every language with
   same line had before, takes the rest of the old lines as they are: typing in a
   long file tokenizes a line or two. The state is shared between equal lines, so
   keeping it per line is cheap.
-- **No flicker while typing.** `App::after_edit` sends the edited file as urgent
-  and waits for it up to `EDIT_WAIT` (8 ms) before the frame is drawn (`wait`; the
-  work is still on the other thread). Late, the file shows the app's tokens for a
-  frame or two. Other results that arrive meanwhile go to `backlog`.
+- **No wait while typing (W2-G).** `App::after_edit` sends the edited file as urgent
+  with `ask_after_edit` and never waits: the result comes through `take` in
+  `paint_grammars`, and the worker's `fresh` flag (read in `poll_background`) asks
+  for the redraw. Meanwhile `TokenCache::carry` keeps the grammar colours of the
+  lines the edit did not touch and colours only the edited lines with the app's own
+  tokenizer, so nothing flickers; a partial result is merged with what is carried
+  (`paint_over`) and only chunks whose lines differ are shaped again. A result for
+  an older serial than the one painted is left out.
+- `ask_after_edit` passes `same` = (old serial, lines kept in front, lines kept at the
+  end): `known_hashes` reuses the memo's hashes for those lines and hashes only the
+  changed range.
 - `flying` remembers which version of which file is being worked on, so a file
   asked again every frame is sent once; a finished one is forgotten there.
 - **Scopes to kinds** (`rule_of`): the innermost scope that one of `RULES` fits
@@ -2416,8 +2424,10 @@ app's own tokenizer does not know (`Lang::Plain`), or every language with
   round trip, so nothing is lost on save.
 - `Page::editors` keeps files with edits in memory until saved, so leaving a file
   does not lose what was typed.
-- **`Page::show_edit`, `Page::reload_file`, `Page::file_made` and `Page::file_gone`
-  expect the caller to drop the page's cached text first** (`TextLayer::drop_page`).
+- **`Page::show_edit`, `reload_file`, `file_made` and `file_gone` expect the caller
+  to drop the file's cached text first** (`TextLayer::drop_file`, or `drop_page`).
+  `Page::show_typed` returns `Shown`: the chunks to drop (`drop_file_chunks`), or none
+  for the whole file (`drop_file`); a file with a wrap drops all of its chunks.
 - `show_edit` clears the selections (symbols and lines of that file moved, so what
   pointed at them is stale); the other three select the same names again.
 - **One file at a time.** A change of one file costs that file and the folders
@@ -4050,8 +4060,9 @@ Configuration carries no comments either; what they said:
   drag, so some polling is needed.
 - Background work (`poll_background` busy) still redraws at 10 Hz while it runs; it does not
   report which of its parts changed what is shown.
-- The script step `frames` logs how many frames were drawn since the last one;
-  canvas/idle-no-frames.scn uses it.
+- The script step `frames` logs how many frames were drawn since the last one and
+  the slowest of them (build and render, ms); canvas/idle-no-frames.scn and
+  edit/typing-latency.scn use it.
 
 
 ## W1-F: bounded frame work (implementation handoff)
@@ -4241,6 +4252,7 @@ both parent and descendant termination and subsequent git reuse. Stress incoming
 metadata/file floods, a host that stops reading relay control, and concurrent room
 operations. Measure queue memory and polling latency. Snapshot latency and UI
 cancellation remain explicitly incomplete pending the scope decision above.
+
 ## Test helpers spawn console programs without a window
 Every console program a test starts (git in the git.rs test repos, cmd mklink in the
 extension tests) carries CREATE_NO_WINDOW on Windows. The test binary has no console when
@@ -4342,3 +4354,40 @@ The off-thread reader (offload.rs) hands a file its text without changing its se
 cold file draws blank tokens without touching the token cache revision. The dynamic
 geometry key therefore hashes `has_text()` per visible file; without it, a card drawn blank
 before its text arrived kept its blank geometry until something else moved.
+
+## W2-G: the keystroke path
+
+- **The edited lines only.** `Editor` records the range its edits touched since the
+  last `take_touched` (first line, lines kept at the end, the total before), and
+  `shown`, the serial of the file the canvas shows for it. When the canvas file is
+  still that one, `Page::show_typed` (only `after_edit`; `show_edit`, for its other callers,
+  still takes the whole text) maps the range to the
+  file's lines (the file may
+  lack the editor's last line when it is empty: `normalise` drops it) and calls
+  `Repo::splice_lines`; anything else (another serial, an edit at the end that
+  changes that last empty line, a note, numbers, a fold, a byte order mark, too
+  many lines) takes the whole text again with `replace_source`, as before.
+- `Repo::splice_lines` splices the text, the line starts and `max_cols` (the whole
+  maximum again only when the widest line was removed), and `syntax::respliced`
+  tokenizes from the start of the edited chunk until past it; when the line count is
+  the same it keeps going until the state matches the old chunk's, so blocks and
+  comment flags are exact, otherwise later ones are moved from the old ones.
+  Symbols and `impl` lines are moved by the line and byte delta; names that start
+  inside the edited lines are left out until the analysis comes back. The bloom
+  filters are emptied ("may hold anything"), so search and grep read the file.
+  `root` becomes `None`: the edited text must never be dropped and read from disk.
+- **Analysis on a worker** (`analyser.rs`): `after_edit` sends the text, keyed by
+  page, file and serial; the thread keeps only the latest per file, runs
+  `scan::analysed` (the full `syntax::analyze` and `keep_names`) and wakes the UI.
+  `poll_background` (`take_edit_analysis`) installs it with `Repo::take_analysis`,
+  which refuses a result for another serial; the chunks whose comment flag changed
+  are dropped from the token and text caches, the bars are written again and
+  `symbols_stale` runs the symbol index and the imports as before (700 ms after
+  typing; that step is still on the UI thread).
+- **Save All** (`save_some`) takes the texts first, writes them with
+  `files::write_atomic` on up to eight scoped threads and joins them before going
+  on (git, quitting and autosave rely on the files being written when it returns),
+  then registers each write with the watcher (`Watcher::wrote`), reads each file
+  back once and refreshes git once per page.
+- `canvas-render/examples/update_bench.rs` measures "typing a character in place"
+  (the splice) and a 20000-line file (the whole text again against the splice).

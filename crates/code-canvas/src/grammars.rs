@@ -14,7 +14,6 @@ pub const MAX_LINES: usize = 200_000;
 const MAX_LINE_BYTES: usize = 4_000;
 const SLICE: Duration = Duration::from_millis(15);
 const SEND_EVERY: Duration = Duration::from_millis(150);
-const EDIT_WAIT: Duration = Duration::from_millis(8);
 const MEMO_LINES: usize = 400_000;
 
 #[derive(Default)]
@@ -85,6 +84,7 @@ struct Job {
     starts: Vec<u32>,
     urgent: bool,
     generation: u64,
+    same: Option<(u64, usize, usize)>,
 }
 
 enum ToWorker {
@@ -99,8 +99,8 @@ pub struct Grammars {
     generation: u64,
     worker: Option<(Sender<ToWorker>, Receiver<Done>)>,
     flying: HashMap<(u32, u32), u64>,
-    backlog: Vec<Done>,
     hurry: Arc<AtomicBool>,
+    fresh: Arc<AtomicBool>,
 }
 
 impl Default for Grammars {
@@ -111,8 +111,8 @@ impl Default for Grammars {
             generation: 0,
             worker: None,
             flying: HashMap::new(),
-            backlog: Vec::new(),
             hurry: Arc::new(AtomicBool::new(false)),
+            fresh: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -130,7 +130,6 @@ impl Grammars {
         self.matcher = Arc::new(matcher);
         self.generation += 1;
         self.flying.clear();
-        self.backlog.clear();
         if !self.matcher.is_empty() || self.worker.is_some() {
             log::info!(
                 "grammars of extensions: {} (for {} file names and extensions)",
@@ -144,7 +143,7 @@ impl Grammars {
     }
 
     fn sender(&mut self) -> &Sender<ToWorker> {
-        let hurry = self.hurry.clone();
+        let (hurry, fresh) = (self.hurry.clone(), self.fresh.clone());
         &self
             .worker
             .get_or_insert_with(|| {
@@ -152,7 +151,7 @@ impl Grammars {
                 let (done, from) = mpsc::channel();
                 let spawned = std::thread::Builder::new()
                     .name("grammars".into())
-                    .spawn(move || Worker { hurry, ..Worker::new(done) }.run(jobs));
+                    .spawn(move || Worker { hurry, fresh, ..Worker::new(done) }.run(jobs));
                 if let Err(e) = spawned {
                     log::error!("the grammar thread did not start: {e}");
                 }
@@ -171,6 +170,21 @@ impl Grammars {
     }
 
     pub fn ask(&mut self, page: u32, index: usize, file: &SourceFile, urgent: bool) -> Option<u64> {
+        self.ask_with(page, index, file, urgent, None)
+    }
+
+    pub fn ask_after_edit(&mut self, page: u32, index: usize, file: &SourceFile, same: (u64, usize, usize)) {
+        self.ask_with(page, index, file, true, Some(same));
+    }
+
+    fn ask_with(
+        &mut self,
+        page: u32,
+        index: usize,
+        file: &SourceFile,
+        urgent: bool,
+        same: Option<(u64, usize, usize)>,
+    ) -> Option<u64> {
         let serial = file.serial();
         if self.flying.get(&(page, index as u32)) == Some(&serial) || !self.matcher.paints(file) {
             return None;
@@ -186,6 +200,7 @@ impl Grammars {
             starts: file.line_starts().to_vec(),
             urgent,
             generation: self.generation,
+            same,
         };
         self.flying.insert((page, index as u32), serial);
         self.sender().send(ToWorker::Paint(job)).ok()?;
@@ -196,10 +211,10 @@ impl Grammars {
     }
 
     pub fn take(&mut self) -> Vec<Done> {
-        let mut out = std::mem::take(&mut self.backlog);
-        if let Some((_, rx)) = &self.worker {
-            out.extend(rx.try_iter());
-        }
+        let mut out: Vec<Done> = match &self.worker {
+            Some((_, rx)) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
         out.retain(|done| done.generation == self.generation);
         for done in out.iter().filter(|done| done.complete) {
             if self.flying.get(&(done.page, done.file)) == Some(&done.serial) {
@@ -209,20 +224,8 @@ impl Grammars {
         out
     }
 
-    pub fn wait(&mut self, page: u32, index: usize, serial: u64) -> Option<Arc<Painted>> {
-        let until = Instant::now() + EDIT_WAIT;
-        let rx = &self.worker.as_ref()?.1;
-        loop {
-            let left = until.checked_duration_since(Instant::now())?;
-            let done = rx.recv_timeout(left).ok()?;
-            let ours = (done.page, done.file, done.serial, done.complete, done.generation)
-                == (page, index as u32, serial, true, self.generation);
-            if ours {
-                self.flying.remove(&(page, index as u32));
-                return Some(done.painted);
-            }
-            self.backlog.push(done);
-        }
+    pub fn fresh(&self) -> bool {
+        self.fresh.swap(false, Ordering::Relaxed)
     }
 
     pub fn forget_page(&mut self, page: u32) {
@@ -340,6 +343,28 @@ fn cut(line: &str, start: usize, end: usize, rule: Rule, out: &mut Vec<Piece>) {
     }
 }
 
+type Known = (u64, bool, usize);
+
+fn known_hashes(
+    old: Option<Known>,
+    old_hash: impl Fn(usize) -> u64,
+    same: Option<(u64, usize, usize)>,
+    total: usize,
+    hash: impl Fn(usize) -> u64,
+) -> Vec<u64> {
+    let Some(((_, complete, len), (_, head, tail))) = old.zip(same).filter(|((was, ..), (serial, ..))| was == serial)
+    else {
+        return (0..total).map(hash).collect();
+    };
+    let head = head.min(len).min(total);
+    let tail = if complete { tail.min(len - head).min(total - head) } else { 0 };
+    let mut hashes = Vec::with_capacity(total);
+    hashes.extend((0..head).map(&old_hash));
+    hashes.extend((head..total - tail).map(hash));
+    hashes.extend((len - tail..len).map(old_hash));
+    hashes
+}
+
 fn hash_line(text: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
@@ -353,6 +378,7 @@ struct Line {
 }
 
 struct Memo {
+    serial: u64,
     language: String,
     lines: Vec<Line>,
     complete: bool,
@@ -409,6 +435,7 @@ struct Worker {
     clock: u64,
     empty: Arc<[Piece]>,
     hurry: Arc<AtomicBool>,
+    fresh: Arc<AtomicBool>,
 }
 
 fn plain_json(bytes: &[u8]) -> Vec<u8> {
@@ -427,6 +454,7 @@ impl Worker {
             clock: 0,
             empty: Arc::from(Vec::new()),
             hurry: Arc::new(AtomicBool::new(false)),
+            fresh: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -501,7 +529,13 @@ impl Worker {
             let task = self.tasks.remove(at);
             if !task.lines.is_empty() {
                 self.clock += 1;
-                let memo = Memo { language: task.job.language, lines: task.lines, complete: false, used: self.clock };
+                let memo = Memo {
+                    serial: task.job.serial,
+                    language: task.job.language,
+                    lines: task.lines,
+                    complete: false,
+                    used: self.clock,
+                };
                 self.memos.insert(key.clone(), memo);
             }
         }
@@ -512,8 +546,10 @@ impl Worker {
             let end = job.starts.get(i + 1).map_or(job.text.len(), |&next| next as usize - 1);
             job.text.get(start..end).unwrap_or("")
         };
-        let hashes: Vec<u64> = (0..total).map(|i| hash_line(line(i))).collect();
         let memo = self.memos.remove(&key).filter(|memo| memo.language == job.language);
+        let known = memo.as_ref().map(|memo| (memo.serial, memo.complete, memo.lines.len()));
+        let old_hash = |i: usize| memo.as_ref().map_or(0, |memo| memo.lines[i].hash);
+        let hashes = known_hashes(known, old_hash, job.same, total, |i| hash_line(line(i)));
         let (mut lines, complete) = memo.map_or((Vec::new(), false), |memo| (memo.lines, memo.complete));
         let prefix = lines.iter().zip(&hashes).take_while(|(line, hash)| line.hash == **hash).count();
         let old_total = lines.len();
@@ -612,6 +648,7 @@ impl Worker {
             };
             (task.sent, task.sent_lines) = (Some(Instant::now()), task.lines.len());
             if self.out.send(done).is_ok() {
+                self.fresh.store(true, Ordering::Relaxed);
                 crate::ext::wake_ui();
             }
         }
@@ -630,7 +667,7 @@ impl Worker {
         }
         self.clock += 1;
         let Task { job, lines, .. } = task;
-        let memo = Memo { language: job.language, lines, complete: true, used: self.clock };
+        let memo = Memo { serial: job.serial, language: job.language, lines, complete: true, used: self.clock };
         self.memos.insert((job.page, job.rel_path), memo);
         let mut kept: usize = self.memos.values().map(|memo| memo.lines.len()).sum();
         while kept > MEMO_LINES && self.memos.len() > 1 {
@@ -803,6 +840,7 @@ mod tests {
             starts,
             urgent: true,
             generation: worker.generation,
+            same: None,
         };
         worker.start(job);
         while !worker.tasks.is_empty() {
@@ -839,5 +877,22 @@ mod tests {
         text.replace_range(0..0, "(* ");
         let third = worker_paints(&mut worker, &rx, &text, 3);
         assert!(!third.lines[300].is_empty() && third.lines[300].iter().all(|p| p.kind == TokenKind::Comment));
+    }
+
+    #[test]
+    fn an_edit_hashes_only_the_lines_it_changed() {
+        let old: Vec<u64> = (0..10).collect();
+        let new: Vec<u64> = vec![0, 1, 2, 77, 78, 4, 5, 6, 7, 8, 9];
+        let hashed = std::cell::Cell::new(0);
+        let hash = |i: usize| {
+            hashed.set(hashed.get() + 1);
+            new[i]
+        };
+        let made = known_hashes(Some((5, true, old.len())), |i| old[i], Some((5, 3, 6)), new.len(), hash);
+        assert_eq!((made, hashed.get()), (new.clone(), 2));
+        let stale = known_hashes(Some((4, true, old.len())), |i| old[i], Some((5, 3, 6)), new.len(), |i| new[i]);
+        assert_eq!(stale, new, "a memo of other text is not trusted");
+        let partial = known_hashes(Some((5, false, 4)), |i| old[i], Some((5, 3, 6)), new.len(), |i| new[i]);
+        assert_eq!(partial, new);
     }
 }
