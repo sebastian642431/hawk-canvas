@@ -25,13 +25,22 @@ mod file_view;
 mod files_tree;
 mod find_bar;
 mod git_panel;
+mod goto;
 mod history_panel;
+mod markers;
 mod minimap;
+mod plan;
+pub use plan::{PlanCard, PlanEdit, PlanOp, PlanView};
+mod pill;
 mod progress_banner;
 mod rebase_panel;
 mod search_panel;
 mod settings;
 mod versions_menu;
+mod web_card;
+mod welcome;
+
+pub use web_card::{ShownWeb, Trail, WebOp};
 
 use crate::keys::{Command, Keymap};
 
@@ -39,6 +48,7 @@ pub use crate::rails::Side;
 pub use console::ConsoleOp;
 pub use files_tree::{Clip as TreeClip, DropAt, TreeOp};
 pub use find_bar::{Find, FindIn, FindKept, FindOp};
+pub use markers::Markers;
 pub use minimap::{Minimap, REACH as MINIMAP_REACH};
 pub use search_panel::{SearchOp, SearchView};
 pub use settings::{ask_reset as settings_ask_reset, SettingsView, Tab as SettingsTab};
@@ -272,10 +282,12 @@ fn kind_glyph(kind: &str) -> (&'static str, Color32) {
     (crate::codicons::glyph(name).unwrap_or(icons::CODE), c(color))
 }
 
+#[derive(Default)]
 pub struct QuickOpen {
     pub query: String,
     pub selected: usize,
     pub focus: bool,
+    pub cache: goto::Cache,
 }
 
 pub struct CardPlace {
@@ -351,8 +363,11 @@ pub struct UiState {
     pub ask: Option<Ask>,
     pub share: ShareView,
     pub workspace: Vec<WorkspaceRow>,
+    pub recent: Vec<std::path::PathBuf>,
     pub agents: Vec<AgentView>,
     pub agent_marks: Vec<AgentMark>,
+    pub markers: Markers,
+    pub plan: PlanView,
     pub agent_trails: Vec<AgentTrail>,
     pub claude_connected: bool,
     pub restricted: bool,
@@ -378,6 +393,8 @@ pub struct UiState {
     pub pen: crate::doodle::Pen,
     pub doodles: Vec<(Vec<Pos2>, f32, Color32)>,
     pub rubber: Option<(Pos2, f32)>,
+    pub web: Vec<ShownWeb>,
+    pub web_trails: Vec<[Pos2; 2]>,
     pub commit_ai: crate::commit_ai::Settings,
     file_icons: FileIcons,
     /// The views of a container's card that are folded away, by view id.
@@ -448,8 +465,11 @@ impl Default for UiState {
             ask: None,
             share: ShareView::default(),
             workspace: Vec::new(),
+            recent: Vec::new(),
             agents: Vec::new(),
             agent_marks: Vec::new(),
+            markers: Default::default(),
+            plan: PlanView::default(),
             agent_trails: Vec::new(),
             claude_connected: false,
             restricted: false,
@@ -473,6 +493,8 @@ impl Default for UiState {
             pen: Default::default(),
             doodles: Vec::new(),
             rubber: None,
+            web: Vec::new(),
+            web_trails: Vec::new(),
             commit_ai: Default::default(),
             file_icons: FileIcons::default(),
             tree_shut: Default::default(),
@@ -678,6 +700,7 @@ impl UiState {
 }
 
 pub enum Action {
+    Web(WebOp),
     Tree(TreeOp),
     TrustFolders,
     ShowChurn,
@@ -685,6 +708,7 @@ pub enum Action {
     SwitchTab(usize),
     CloseTab(usize),
     OpenFolder,
+    OpenRecent(std::path::PathBuf),
     Rescan,
     FlyToPath(String),
     /// A changed file of Source Control: the canvas goes to its first change, or to the next one
@@ -747,6 +771,7 @@ pub enum Action {
     InstallUpdate,
     AcceptCompletion(usize),
     SetOnlyChanged(bool),
+    ClassesLens(bool),
     /// With only the changed files shown: also the files of their folders, also their neighbours.
     SetChangedAround {
         folders: bool,
@@ -788,6 +813,7 @@ pub enum Action {
     Share(ShareOp),
     Workspace(WorkspaceOp),
     Agent(AgentOp),
+    Plan(PlanOp),
     ToggleUi,
     Commands,
     RevealInFiles(String),
@@ -1114,7 +1140,10 @@ pub fn build(
         st.pictures.clear();
         st.doodles.clear();
         st.rubber = None;
+        st.web.clear();
+        st.web_trails.clear();
     }
+    web_card::paint(ui, &on_canvas, st, actions);
     for (picture, at) in st.pictures.drain(..) {
         on_canvas.image(picture, at, whole, Color32::WHITE);
     }
@@ -1130,10 +1159,14 @@ pub fn build(
         on_canvas.circle_stroke(at, reach, Stroke::new(1.0, pal().text));
     }
     if !in_tab {
-        center_message(ui, canvas, pages.get(active), &st.keys);
+        match pages.get(active) {
+            Some(page) => center_message(ui, canvas, Some(page), &st.keys),
+            None => welcome::show(ui.ctx(), st, canvas, actions),
+        }
         switch_pill(ui, canvas, pages, active);
         agent_marks(&ctx, &on_canvas, st, canvas);
         peer_marks(&on_canvas, st, canvas);
+        plan::board(ui, &on_canvas, st, canvas, actions);
         card_button(ui, &on_canvas, st, actions);
     }
     if !bare {
@@ -1147,7 +1180,7 @@ pub fn build(
             };
             file_view::view(ui, st, pages, ext, canvas, area, actions);
         } else if st.prefs.toolbar {
-            toolbar(&ctx, st, canvas, info, actions);
+            toolbar(&ctx, st, canvas, info, pages.get(active).is_some_and(|page| page.classes), actions);
         }
     }
     let focused = ctx.input(|i| i.focused);
@@ -1165,8 +1198,14 @@ pub fn build(
     files_tree::drag_step(&ctx, st, pages.get(active).map(|page| page.root.as_path()), actions);
     let commit_shown = pages.get(active).is_some_and(|page| page.showing.is_some());
     following_bar(&ctx, st, canvas, commit_shown, actions);
+    if !bare && st.tabs.front().is_none() {
+        pill::pill(&ctx, st, canvas, pages.get(active), actions);
+    }
     if !bare && st.prefs.minimap && st.tabs.front().is_none() {
         minimap::minimap(&ctx, st, canvas, pages.get(active), ext, actions);
+    }
+    if !bare && !in_tab {
+        markers::markers(&ctx, st, canvas, pages.get(active).map(|page| page.id), actions);
     }
     share_panel(&ctx, st, actions);
     card_menu(&ctx, st, canvas, actions);
@@ -1322,7 +1361,7 @@ fn header(ui: &mut egui::Ui, st: &mut UiState, actions: &mut Vec<Action>) {
                 pal().text_dim,
             );
             if resp.clicked() {
-                st.quick = Some(QuickOpen { query: String::new(), selected: 0, focus: true });
+                st.quick = Some(QuickOpen { focus: true, ..Default::default() });
             }
         }
     });
@@ -3910,6 +3949,9 @@ fn help_panel(ui: &mut egui::Ui, keys: &Keymap) {
             "Find",
             vec![
                 ("Go to a file or folder", key(Command::GoToFile)),
+                ("Go to a line of the file in front", key(Command::GoToLine)),
+                ("Go to a symbol of the file in front", key(Command::GoToSymbol)),
+                ("Go to a symbol of the folder", key(Command::GoToWorkspaceSymbol)),
                 ("Search in files", key(Command::SearchInFiles)),
                 ("Find files on the canvas (or in the selected file)", key(Command::Find)),
                 ("Replace in the selected file", key(Command::Replace)),
@@ -4231,7 +4273,14 @@ fn switch_pill(ui: &mut egui::Ui, canvas: Rect, pages: &[Page], active: usize) {
     painter.galley(at, galley, pal().text);
 }
 
-fn toolbar(ctx: &egui::Context, st: &mut UiState, canvas: Rect, info: &FrameInfo, actions: &mut Vec<Action>) {
+fn toolbar(
+    ctx: &egui::Context,
+    st: &mut UiState,
+    canvas: Rect,
+    info: &FrameInfo,
+    classes: bool,
+    actions: &mut Vec<Action>,
+) {
     let pos = Pos2::new(canvas.left() + 12.0, canvas.bottom() - 50.0);
     let resp =
         egui::Area::new(egui::Id::unique("toolbar")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -4308,6 +4357,10 @@ fn toolbar(ctx: &egui::Context, st: &mut UiState, canvas: Rect, info: &FrameInfo
                             .clicked()
                         {
                             actions.push(Action::FormatFile(None));
+                        }
+                        plan::toolbar_button(ui, st, b, actions);
+                        if icon_button(ui, icons::LIST_TREE, b, classes, pal().hover).on_hover_text("Classes lens: cards show only their types, fields and methods").clicked() {
+                            actions.push(Action::ClassesLens(!classes));
                         }
                         ui.add_space(4.0);
                         let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
@@ -5285,6 +5338,10 @@ pub enum Asked {
         folder: std::path::PathBuf,
         forget: bool,
     },
+    WebAddress {
+        card: Option<(usize, u64)>,
+        name: String,
+    },
     Overwrite {
         folder: std::path::PathBuf,
         path: String,
@@ -5303,7 +5360,11 @@ pub enum Asked {
         folder: std::path::PathBuf,
         shared: bool,
     },
-    Exit,
+    Restore,
+    DiskChanged {
+        folder: std::path::PathBuf,
+        path: String,
+    },
     ResetColours,
     DeleteTheme {
         key: String,
@@ -5387,6 +5448,7 @@ impl NameFor {
 pub enum Answer {
     Yes,
     Other,
+    Third,
     Cancel,
 }
 
@@ -5592,7 +5654,7 @@ fn ask_modal(ctx: &egui::Context, st: &mut UiState, actions: &mut Vec<Action>) {
         });
     if let Some(answer) = answer {
         if let Some(mut ask) = st.ask.take() {
-            if let Asked::GitNamed { name, .. } = &mut ask.about {
+            if let Asked::GitNamed { name, .. } | Asked::WebAddress { name, .. } = &mut ask.about {
                 *name = std::mem::take(&mut ask.typed);
             }
             actions.push(Action::Answered(ask.about, answer));
@@ -5605,6 +5667,7 @@ pub enum MenuOn {
     Canvas,
     Folder { path: String, collapsed: bool },
     File { path: String },
+    Web { page: usize, id: u64, follow_here: bool, live: bool, assistants: Vec<(u64, String)> },
 }
 
 pub struct CardMenu {
@@ -5617,6 +5680,7 @@ pub struct CardMenu {
     pub untracked: bool,
     pub place: Option<Rect>,
     pub nothing_open: bool,
+    pub docs: Option<crate::docs::Docs>,
 }
 
 fn menu_row_key(ui: &mut egui::Ui, glyph: &str, label: &str, key: &str) -> bool {
@@ -5669,6 +5733,13 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
                     if menu_row(ui, file_tabs::codicon("go-to-file", icons::FILE), "Open in a tab") {
                         chosen.push(Action::Tabs(crate::file_tabs::TabOp::Open(path.into())));
                     }
+                    if let Some(docs) = &menu.docs {
+                        let book = crate::codicons::glyph("book").unwrap_or(icons::FILE_TEXT);
+                        let label = format!("Open docs for {}", crate::web_card::plain(&docs.label, 28));
+                        if menu_row(ui, book, &label) {
+                            chosen.push(Action::Web(WebOp::Docs(path.clone(), docs.url.clone())));
+                        }
+                    }
                     menu_gap(ui);
                     let part = |what: Part, line: u32| Action::Git(GitOp::Part { path: path.clone(), line, what });
                     if let Some(line) = menu.line {
@@ -5700,12 +5771,15 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
                         chosen.push(Action::ToggleCollapsed(path.clone()));
                     }
                 }
+                MenuOn::Web { page, id, follow_here, live, assistants } => {
+                    web_menu(ui, (*page, *id), (*follow_here, *live), assistants, &mut chosen)
+                }
                 MenuOn::Canvas => {}
             }
             let target = match &on {
                 MenuOn::File { path } => Some((path.clone(), false)),
                 MenuOn::Folder { path, .. } => Some((path.clone(), true)),
-                MenuOn::Canvas => None,
+                MenuOn::Canvas | MenuOn::Web { .. } => None,
             };
             if let Some((path, is_dir)) = &target {
                 let inside = !path.is_empty();
@@ -5785,6 +5859,63 @@ fn card_menu(ctx: &egui::Context, st: &mut UiState, canvas: Rect, actions: &mut 
         actions.extend(chosen);
         st.card_menu = None;
     }
+}
+
+fn web_menu(
+    ui: &mut egui::Ui,
+    at: (usize, u64),
+    (follow_here, live): (bool, bool),
+    assistants: &[(u64, String)],
+    chosen: &mut Vec<Action>,
+) {
+    let (page, id) = at;
+    let globe = crate::codicons::glyph("globe").unwrap_or(icons::NETWORK);
+    if !live && menu_row(ui, globe, "Show the page live") {
+        chosen.push(Action::Web(WebOp::Focus(page, id)));
+    }
+    if live && menu_row(ui, icons::REFRESH_CW, "Reload") {
+        chosen.push(Action::Web(WebOp::Go(page, id, crate::webview::WebGo::Reload)));
+    }
+    if menu_row(ui, icons::PENCIL, "Go to an address…") {
+        chosen.push(Action::Web(WebOp::Ask(Some(at))));
+    }
+    let follow = match follow_here {
+        true => "Open links as new cards",
+        false => "Follow links in this card",
+    };
+    if menu_row(ui, icons::WAYPOINTS, follow) {
+        chosen.push(Action::Web(WebOp::FollowHere(page, id, !follow_here)));
+    }
+    let outside = crate::codicons::glyph("link-external").unwrap_or(icons::ARROW_RIGHT);
+    if menu_row(ui, outside, "Open in the browser") {
+        chosen.push(Action::Web(WebOp::Outside(page, id)));
+    }
+    menu_gap(ui);
+    for (tab, name) in assistants {
+        let label = format!("Send the page text to {}", crate::web_card::plain(name, 24));
+        if menu_row(ui, icons::SEND, &label) {
+            chosen.push(Action::Web(WebOp::Send(page, id, *tab)));
+        }
+    }
+    if !assistants.is_empty() {
+        menu_gap(ui);
+    }
+    if menu_row(ui, icons::SCAN, "Fit trail") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::Fit, Some(at))));
+    }
+    if menu_row(ui, icons::LAYOUT_GRID, "Tidy trail") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::Tidy, Some(at))));
+    }
+    if menu_row(ui, icons::GIT_BRANCH, "Close branch") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::CloseBranch, Some(at))));
+    }
+    if menu_row(ui, icons::NETWORK, "Close children") {
+        chosen.push(Action::Web(WebOp::Trail(Trail::CloseChildren, Some(at))));
+    }
+    if menu_row(ui, icons::X, "Close the page") {
+        chosen.push(Action::Web(WebOp::Close(page, id)));
+    }
+    menu_gap(ui);
 }
 
 fn commit_bar(ctx: &egui::Context, st: &mut UiState, page: Option<&Page>, canvas: Rect, actions: &mut Vec<Action>) {
@@ -5868,7 +5999,11 @@ fn quick_score(path: &str, query: &str) -> Option<i32> {
     None
 }
 
-fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(String, Action)> {
+fn palette_commands(
+    ext: &Extensions,
+    diff: crate::page::DiffView,
+    recent: &[std::path::PathBuf],
+) -> Vec<(String, Action)> {
     let mut out: Vec<(String, Action)> = vec![
         ("File: Open Folder…".into(), Action::OpenFolder),
         ("File: Save (the file being edited, or every unsaved file)".into(), Action::SaveFile),
@@ -5876,6 +6011,11 @@ fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(Strin
         ("Find Files and Folders on the Canvas (or in the Selected File)".into(), Action::Find(FindOp::Open)),
         ("Replace in the Selected File".into(), Action::Find(FindOp::OpenReplace)),
         ("Markdown: Open Preview".into(), Action::PreviewSelected),
+        ("Web: Open a Page…".into(), Action::Web(WebOp::Ask(None))),
+        ("Web: Fit Trail".into(), Action::Web(WebOp::Trail(Trail::Fit, None))),
+        ("Web: Tidy Trail".into(), Action::Web(WebOp::Trail(Trail::Tidy, None))),
+        ("Web: Close Branch".into(), Action::Web(WebOp::Trail(Trail::CloseBranch, None))),
+        ("Web: Close Children".into(), Action::Web(WebOp::Trail(Trail::CloseChildren, None))),
         ("View: Explorer".into(), Action::Show(Panel::Files)),
         ("View: Search".into(), Action::Show(Panel::Search)),
         ("View: Source Control".into(), Action::Show(Panel::Changes)),
@@ -5904,6 +6044,8 @@ fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(Strin
         ("Source Control: Open All Commits".into(), Action::Show(Panel::History)),
         ("Source Control: Show Only Changed Files".into(), Action::SetOnlyChanged(true)),
         ("Source Control: Show All Files".into(), Action::SetOnlyChanged(false)),
+        ("View: Classes Lens On".into(), Action::ClassesLens(true)),
+        ("View: Classes Lens Off".into(), Action::ClassesLens(false)),
         ("Source Control: Stop Showing the Commit".into(), Action::ShowCommit(None)),
         ("View: Show or Hide the Interface".into(), Action::ToggleUi),
         ("Sharing: Share This Session or Join One".into(), Action::Share(ShareOp::Panel)),
@@ -5930,6 +6072,7 @@ fn palette_commands(ext: &Extensions, diff: crate::page::DiffView) -> Vec<(Strin
         ("Extensions: Install from VSIX…".into(), Action::InstallVsix),
     ];
     out.extend(console::palette());
+    out.extend(recent.iter().map(|path| (welcome::recent_label(path), Action::OpenRecent(path.clone()))));
     use crate::versions::{Bulk, Op};
     let versions = [
         ("Versions: Update Dependencies of the File to Their Latest Versions", Op::Update(Bulk::Latest, None)),
@@ -5959,6 +6102,8 @@ fn quick_open(
     actions: &mut Vec<Action>,
 ) {
     let in_tab = st.tabs.front().is_some();
+    let current = goto::current_file(page, st.tabs.front_path());
+    let recent = st.recent.clone();
     let Some(q) = &mut st.quick else { return };
     let file_icons = &mut st.file_icons;
     let mut close = false;
@@ -5977,7 +6122,7 @@ fn quick_open(
                     let edit = search_field(
                         ui,
                         &mut q.query,
-                        "Go to a file or folder by name   ·   > for commands",
+                        "Go to a file or folder by name  ·  > commands  ·  : line  ·  @ symbol  ·  # symbols",
                         icons::SEARCH,
                     );
                     if q.focus {
@@ -5996,7 +6141,7 @@ fn quick_open(
                     if let Some(filter) = q.query.strip_prefix('>') {
                         let filter = filter.trim().to_lowercase();
                         let diff = page.map(|page| page.diff).unwrap_or_default();
-                        let mut rows: Vec<(i32, String, Action)> = palette_commands(ext, diff)
+                        let mut rows: Vec<(i32, String, Action)> = palette_commands(ext, diff, &recent)
                             .into_iter()
                             .filter_map(|(label, action)| {
                                 let score = if filter.is_empty() {
@@ -6060,6 +6205,11 @@ fn quick_open(
                         if esc || (edit.lost_focus() && !enter && !ui.rect_contains_pointer(ui.min_rect())) {
                             close = true;
                         }
+                        return;
+                    }
+
+                    if let Some((mode, _)) = goto::Mode::of(&q.query) {
+                        close = goto::show(ui, q, mode, page, current, &edit, actions);
                         return;
                     }
 

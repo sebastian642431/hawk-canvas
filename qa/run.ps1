@@ -120,8 +120,19 @@ if ($head.ContainsKey('relay')) {
     if ($relay.HasExited) { Write-Output "FAIL $name`: the relay did not start: $(Get-Content $relayLog -Raw)"; exit 2 }
 }
 
+$webServer = $null
+$webAddress = ''
+if ($head['web'] -eq 'on') {
+    $port = Get-Random -Minimum 50001 -Maximum 60000
+    $webAddress = "http://127.0.0.1:$port"
+    $webArgs = @('-I', '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', (Join-Path $PSScriptRoot 'fake\web'))
+    $webServer = Start-Process -FilePath python -ArgumentList $webArgs -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Work 'web.log') -RedirectStandardOutput (Join-Path $Work 'web.out')
+    Start-Sleep -Milliseconds 800
+    if ($webServer.HasExited) { Write-Output "FAIL $name`: the web pages were not served: $(Get-Content (Join-Path $Work 'web.log') -Raw)"; exit 2 }
+}
+
 function Fill([string]$step) {
-    $places = @{ '{FIX}' = $fix; '{WORK}' = $Work; '{REPO}' = $repo; '{RELAY}' = $relayAddress }
+    $places = @{ '{FIX}' = $fix; '{WORK}' = $Work; '{REPO}' = $repo; '{RELAY}' = $relayAddress; '{WEB}' = $webAddress }
     foreach ($name in $places.Keys) {
         $path = $places[$name]
         if ($step.TrimStart().StartsWith('agent ') -or $step.TrimStart().StartsWith('touch ')) { $path = $path.Replace('\', '/') }
@@ -129,9 +140,9 @@ function Fill([string]$step) {
     }
     return $step
 }
-$hostScript = (@($steps.host) | ForEach-Object { Fill $_ }) -join '; '
-$guestScript = (@($steps.guest) | ForEach-Object { Fill $_ }) -join '; '
-$againScript = (@($steps.again) | ForEach-Object { Fill $_ }) -join '; '
+$hostScript = ((@($steps.host) | ForEach-Object { Fill $_ }) -join "`n") + "`n"
+$guestScript = ((@($steps.guest) | ForEach-Object { Fill $_ }) -join "`n") + "`n"
+$againScript = ((@($steps.again) | ForEach-Object { Fill $_ }) -join "`n") + "`n"
 
 function Read-Log($dir) {
     # Builds from before the name Hawk Canvas write code-canvas.log.
@@ -294,6 +305,10 @@ foreach ($want in $many['absent-file']) {
 if ($fakeGitHub) {
     try { & taskkill /PID $fakeGitHub.Id /T /F | Out-Null } catch {}
     foreach ($variable in 'CODE_CANVAS_GITHUB_SITE', 'CODE_CANVAS_GITHUB_API', 'CODE_CANVAS_GITHUB_CLIENT') { Remove-Item "Env:$variable" -ErrorAction SilentlyContinue }
+}
+
+if ($webServer) {
+    try { & taskkill /PID $webServer.Id /T /F | Out-Null } catch {}
 }
 
 if ($fakeOpenVsx) {

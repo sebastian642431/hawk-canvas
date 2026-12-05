@@ -1,10 +1,10 @@
-title: A guest that has a folder of its own open joins and leaves: its folder stays, is not shared, and its unsaved text is still asked about on closing
+title: A guest that has a folder of its own open joins and leaves: its folder stays, is not shared, and its unsaved text is kept on closing, without a question
 prefs: {"autosave": false}
 folders: share-text
 fixtures: share-second
 limit: 75
 expect-log: share: share-text is shared, 4 files
-expect-file: share-second\second.txt :: ^own-text\.second one\nsecond two\n$
+expect-file: share-second\second.txt :: ^second one\nsecond two\n$
 expect-file: share-text\notes.txt :: ^line 01\nline 02\n
 guest-expect-log: opening .*fix.share-second
 guest-expect-log: opening .*shared.*share-text
@@ -18,7 +18,6 @@ mark host-with-guest
 wait 12000
 quit
 wait 800
-answer Close without saving
 wait 1000
 === guest
 wait 1000
@@ -48,7 +47,6 @@ mark after-leaving
 wait 500
 quit
 wait 1200
-mark asked-about-own-file
+mark closed-with-own-file
 wait 600
-answer Save and close
 wait 1500

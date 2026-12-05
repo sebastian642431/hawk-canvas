@@ -1,0 +1,27 @@
+title: Ctrl+/ comments a line, Alt+Down moves it, Shift+Alt+Down copies it and Ctrl+Shift+K deletes a line
+folders: edit-commands
+limit: 40
+forbid-log: cannot edit
+expect-file: edit-commands/lines.rs :: (?-i)\Atwo\n// one\nthree\nfour\n\z
+
+wait 3000
+edit lines.rs 1 1
+press ctrl+/
+wait 300
+mark commented
+wait 400
+press alt+down
+wait 300
+mark moved-down
+wait 400
+press shift+alt+down
+wait 300
+mark copied
+wait 400
+press ctrl+shift+k
+wait 300
+mark deleted
+wait 400
+key save
+wait 600
+quit

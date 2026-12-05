@@ -52,6 +52,46 @@ impl TextOp {
         self.parts.iter().all(|part| matches!(part, Part::Retain(_)))
     }
 
+    pub fn lines_touched(&self, base: &str) -> Vec<(usize, usize)> {
+        let chars: Vec<char> = base.chars().collect();
+        let mut line_at = Vec::with_capacity(chars.len() + 1);
+        let mut line = 0;
+        for c in &chars {
+            line_at.push(line);
+            if *c == '\n' {
+                line += 1;
+            }
+        }
+        line_at.push(line);
+        let mut touched = Vec::new();
+        let mut at = 0;
+        for part in &self.parts {
+            match part {
+                Part::Retain(n) => at += n,
+                Part::Insert(_) => {
+                    let line = line_at[at.min(chars.len())];
+                    touched.push((line, line));
+                }
+                Part::Delete(n) => {
+                    let first = line_at[at.min(chars.len())];
+                    let end = (at + n).min(chars.len());
+                    let last = match end > at && chars[end - 1] == '\n' {
+                        true => line_at[end],
+                        false => line_at[end.saturating_sub(1).max(at.min(end))],
+                    };
+                    touched.push((first, last.max(first)));
+                    at += n;
+                }
+            }
+        }
+        touched
+    }
+
+    pub fn same_lines_as(&self, other: &TextOp, base: &str) -> bool {
+        let (mine, theirs) = (self.lines_touched(base), other.lines_touched(base));
+        mine.iter().any(|(a, b)| theirs.iter().any(|(c, d)| a <= d && c <= b))
+    }
+
     pub fn between(old: &str, new: &str) -> TextOp {
         let (a, b): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
         let most = a.len().min(b.len());
@@ -456,5 +496,50 @@ mod tests {
             }
             assert_eq!(host, guest, "round {round}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lines_touched_tests {
+    use super::TextOp;
+
+    const BASE: &str = "zero\none\ntwo\nthree";
+
+    fn changed(new: &str) -> TextOp {
+        TextOp::between(BASE, new)
+    }
+
+    #[test]
+    fn edits_on_different_lines_do_not_meet() {
+        let (mine, theirs) = (changed("zero\none\ntwo MINE\nthree"), changed("zero\nONE\ntwo\nthree"));
+        assert!(!mine.same_lines_as(&theirs, BASE));
+    }
+
+    #[test]
+    fn edits_on_the_same_line_meet() {
+        let (mine, theirs) = (changed("zero\none MINE\ntwo\nthree"), changed("zero\nTHEIRS\ntwo\nthree"));
+        assert!(mine.same_lines_as(&theirs, BASE));
+    }
+
+    #[test]
+    fn edits_on_neighbouring_lines_do_not_meet() {
+        let (mine, theirs) = (changed("zero\none\ntwo MINE\nthree"), changed("zero\none\ntwo\nTHREE"));
+        assert!(!mine.same_lines_as(&theirs, BASE));
+        let (mine, theirs) = (changed("zero MINE\none\ntwo\nthree"), changed("zero\nONE\ntwo\nthree"));
+        assert!(!mine.same_lines_as(&theirs, BASE));
+    }
+
+    #[test]
+    fn a_line_added_at_a_boundary_touches_the_line_it_starts() {
+        let (mine, theirs) = (changed("zero\nnew\none\ntwo\nthree"), changed("zero\nONE\ntwo\nthree"));
+        assert!(mine.same_lines_as(&theirs, BASE));
+        let (mine, theirs) = (changed("zero\nnew\none\ntwo\nthree"), changed("zero\none\ntwo\nTHREE"));
+        assert!(!mine.same_lines_as(&theirs, BASE));
+    }
+
+    #[test]
+    fn a_joined_line_touches_both() {
+        let (mine, theirs) = (changed("zero\none two\nthree"), changed("zero\none\nTWO\nthree"));
+        assert!(mine.same_lines_as(&theirs, BASE));
     }
 }

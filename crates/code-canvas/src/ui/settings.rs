@@ -127,6 +127,20 @@ pub fn ask_reset(st: &mut UiState, ext: &crate::ext::Extensions) {
 const HEAD: f32 = 46.0;
 const NAV: f32 = 190.0;
 
+const AUTO_CLOSE: (&str, &str) = (
+    "Close brackets and quotes automatically",
+    "Typing an opener adds its closer; typing the closer skips over it, Backspace removes the pair, and typing an opener over a selection wraps it.",
+);
+const INSERT_SPACES: (&str, &str) = (
+    "Indent with spaces",
+    "Tab inserts spaces; off inserts a tab character. A file that already indents with tabs keeps tabs.",
+);
+const TRIM_TRAILING: (&str, &str) =
+    ("Trim trailing whitespace on save", "Removes spaces and tabs at the end of each line when a file is saved.");
+const FINAL_NEWLINE: (&str, &str) =
+    ("Insert a final newline on save", "Ends a saved file with a line break if it does not have one.");
+const TAB_SIZE: (&str, &str) = ("Tab size", "How many spaces one indent step inserts.");
+
 const EDITING: [(&str, &str); 10] = [
     (
         "Show newer versions of dependencies",
@@ -187,6 +201,16 @@ const LAST_CHANGE: (&str, &str) = (
 const TRAILS: (&str, &str) = (
     "Show where each assistant has been",
     "Its last places, faint in its colour and joined by a dotted line: a ring where it read, a dot where it edited. They fade out in ten minutes. Point at one to see what it did there.",
+);
+
+const WEB_FOLLOW: (&str, &str) = (
+    "Follow links in the same card",
+    "Off, a link clicked in a web page opens a new card to the right of it, joined by a curve, so the way you read stays on the canvas. On, new pages follow links where they are. Each card has its own pin to change this.",
+);
+
+const WEB_TWO: (&str, &str) = (
+    "Keep two web pages live",
+    "Only the page nearest the middle of the canvas runs; the others show the picture taken when they stopped. On, the two nearest run, which uses more memory.",
 );
 
 const GRAMMARS: (&str, &str) = (
@@ -396,7 +420,17 @@ fn general(ui: &mut egui::Ui, st: &mut UiState, f: &str, actions: &mut Vec<Actio
     }
     let editing = EDITING
         .iter()
-        .chain([&SYMBOLS_PANEL, &MINIMAP, &BLAME_LINE, &LAST_CHANGE])
+        .chain([
+            &SYMBOLS_PANEL,
+            &MINIMAP,
+            &BLAME_LINE,
+            &LAST_CHANGE,
+            &AUTO_CLOSE,
+            &INSERT_SPACES,
+            &TRIM_TRAILING,
+            &FINAL_NEWLINE,
+            &TAB_SIZE,
+        ])
         .any(|(label, about)| hit(f, &[label, about, "Help while editing"]));
     if editing {
         let f = if hit(f, &["Help while editing"]) { "" } else { f };
@@ -418,6 +452,18 @@ fn general(ui: &mut egui::Ui, st: &mut UiState, f: &str, actions: &mut Vec<Actio
             option(ui, f, &mut next.symbols_panel, SYMBOLS_PANEL);
             option(ui, f, &mut next.blame_line, BLAME_LINE);
             option(ui, f, &mut next.last_change, LAST_CHANGE);
+            option(ui, f, &mut next.auto_close, AUTO_CLOSE);
+            option(ui, f, &mut next.insert_spaces, INSERT_SPACES);
+            option(ui, f, &mut next.trim_trailing_whitespace, TRIM_TRAILING);
+            option(ui, f, &mut next.insert_final_newline, FINAL_NEWLINE);
+            if hit(f, &[TAB_SIZE.0, TAB_SIZE.1]) {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut next.tab_size).range(1..=8));
+                    ui.label(RichText::new(TAB_SIZE.0).color(pal().text));
+                });
+                note(ui, TAB_SIZE.1);
+                ui.add_space(4.0);
+            }
         });
     }
     let assistants =
@@ -468,6 +514,14 @@ fn general(ui: &mut egui::Ui, st: &mut UiState, f: &str, actions: &mut Vec<Actio
             ui.add(field);
             ui.add_space(2.0);
             note(ui, "A name or an address, and the port (7878 when none is written). Sharing directly, on the same network or through a VPN, keeps working as before when this is off.");
+        });
+    }
+    if hit(f, &["Web pages", "web", "link", WEB_FOLLOW.0, WEB_FOLLOW.1, WEB_TWO.0, WEB_TWO.1]) {
+        section(ui, crate::codicons::glyph("globe").unwrap_or(icons::NETWORK), "Web pages on the canvas");
+        well(ui, |ui| {
+            option(ui, "", &mut next.web_follow_here, WEB_FOLLOW);
+            option(ui, "", &mut next.web_two_live, WEB_TWO);
+            note(ui, "Web pages keep their own cookies and storage, apart from extensions. They cannot download, ask for the camera, the microphone or your location, or open windows. Ctrl+click a link in a Markdown preview to open it in your browser instead.");
         });
     }
     let never = ["Folders never read", "Files never read", "skip", "ignore", "node_modules"];

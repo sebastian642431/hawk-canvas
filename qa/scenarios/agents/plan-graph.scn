@@ -1,0 +1,41 @@
+title: A plan on the canvas starts its first task, turns orange when the assistant waits, and starts what it unblocks once done
+folders: odd-files
+limit: 60
+expect-log: plan: loaded 3 tasks from \.hawk/plan\.json
+expect-log: plan: assistants are played by
+expect-log: plan: running
+expect-log: plan: t1 is working \(claude\)
+expect-log: plan: t1 needs you \(the assistant is waiting\)
+expect-log: plan: t1 is done
+expect-log: plan: t2 is working \(codex\)
+expect-log: plan: t3 is working \(claude\)
+forbid-log: did not start
+forbid-log: does not run
+forbid-log: script: plan needs
+forbid-log: could not be written
+
+wait 3000
+trust
+wait 800
+answer Trust the folder
+wait 800
+touch .hawk/fake-assistant.cmd @echo off\necho The fake assistant was asked: %*\nping -n 40 127.0.0.1 >nul
+touch .hawk/plan.json {"tasks":[{"id":"t1","title":"Read the parser","prompt":"Read the parser and list what is odd"},{"id":"t2","title":"Fix the odd parts","assistant":"codex","depends_on":["t1"]},{"id":"t3","title":"Write tests for it","parent":"t1","depends_on":["t1"]}]}
+wait 2500
+plan assistant .hawk/fake-assistant.cmd
+plan show
+wait 2000
+mark all-waiting
+plan run
+wait 2500
+mark t1-working
+wait 450
+agent {"agent":"p1","name":"Claude","task":"Read the parser and list what is odd","action":"wait"}
+wait 1500
+mark t1-needs-you
+wait 800
+plan done t1
+wait 3000
+mark t2-and-t3-working
+wait 1000
+quit

@@ -1,0 +1,19 @@
+title: A file another program writes out of view shows a named arrow at the canvas edge for five seconds, and the arrow goes away
+folders: rust-small
+limit: 45
+expect-log: change marker: src/steps\.rs
+forbid-log: change marker: src/util\.rs
+
+wait 3000
+goto src/util.rs
+wait 1200
+zoom 3
+wait 1500
+touch src/steps.rs // written by another program
+wait 1500
+mark marker-at-the-edge
+wait 500
+wait 6500
+mark marker-gone
+wait 500
+quit

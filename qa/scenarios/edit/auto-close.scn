@@ -1,0 +1,26 @@
+title: Typing an opener adds its closer, typing the closer skips it, and Backspace between a pair removes both
+folders: edit-commands
+limit: 40
+forbid-log: cannot edit
+expect-file: edit-commands/pairs.rs :: (?-i)\Aa\(b\)\n"q"\n\nb\n\z
+
+wait 3000
+edit pairs.rs 1 2
+typed (b)
+wait 300
+mark brackets-closed
+wait 400
+key enter
+typed "q"
+wait 300
+mark quotes-closed
+wait 400
+key enter
+typed [
+key backspace
+wait 300
+mark pair-removed
+wait 400
+key save
+wait 600
+quit

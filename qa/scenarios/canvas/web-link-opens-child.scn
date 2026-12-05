@@ -1,0 +1,33 @@
+title: A link of a web page card opens a new card to its right joined by a curve; focus, tidy, fit and close the children of the trail, then follow a link in the same card
+folders: rust-small
+web: on
+expect-log: a web page opens as card 1$
+expect-log: a link opens web card 2 from card 1$
+expect-log: script: web card 2 of folder 0 parent Some\(1\) \w+ snapshot \w+ follow false url http://127\.0\.0\.1:\d+/page2\.html
+expect-log: web page cards closed: 1$
+expect-log: script: web card 1 of folder 0 parent None live snapshot \w+ follow true url http://127\.0\.0\.1:\d+/page2\.html title "QA page two"$
+forbid-log: a link opens web card 3
+forbid-log: script: web click with no card
+
+wait 3000
+web open {WEB}/index.html
+wait 4500
+web click a#next
+wait 3500
+mark child
+web report
+web focus 1
+wait 3500
+web tidy
+web fit
+wait 1500
+mark trail
+web close-children
+wait 300
+web follow on
+web click a#next
+wait 3500
+mark followed
+web report
+wait 500
+quit

@@ -12,7 +12,6 @@ share stop
 wait 6000
 quit
 wait 800
-answer Close without saving
 wait 1000
 === guest
 wait 2500

@@ -742,6 +742,76 @@ impl Repo {
         places
     }
 
+    pub fn lensed_file(&self, index: usize, opts: &ScanOptions) -> Option<(SourceFile, crate::lens::Lensed, String)> {
+        use crate::lens::Part;
+        let real = &self.files[index];
+        let dialect = crate::symbols::Dialect::from_path(&real.rel_path);
+        let plain = real.note.is_none() && real.numbers.is_none() && real.fold == 0;
+        if !plain || dialect == crate::symbols::Dialect::None || real.analysis.symbols.is_empty() {
+            return None;
+        }
+        let (lensed, within, plain) = real.peek(|text, starts| {
+            let lensed = crate::lens::lens(text, starts, &real.analysis.symbols, dialect)?;
+            let start = |line: u32| starts.get(line as usize).copied().unwrap_or(0);
+            let within: Vec<u32> =
+                real.analysis.symbols.iter().map(|s| s.name_start.saturating_sub(start(s.line))).collect();
+            Some((lensed, within, text.to_string()))
+        })?;
+        let mut file = build_file(real.rel_path.clone(), &lensed.text, opts);
+        let rows = lensed.rows.len().max(1) as u32;
+        let mut row_at = vec![u32::MAX; real.line_count()];
+        for (at, row) in lensed.rows.iter().enumerate() {
+            let slot = row_at.get_mut(row.line as usize).filter(|slot| **slot == u32::MAX || row.part != Part::Fold);
+            if let Some(slot) = slot {
+                *slot = at as u32;
+            }
+        }
+        let mut last = 0;
+        for slot in &mut row_at {
+            if *slot == u32::MAX {
+                *slot = last;
+            }
+            last = *slot;
+        }
+        let row_of = |line: u32| row_at.get(line as usize).copied().unwrap_or(rows - 1).min(rows - 1);
+        let shown_starts = file.loaded.get().map(|loaded| loaded.line_starts.clone()).unwrap_or_default();
+        let mut symbols = real.analysis.symbols.clone();
+        for (symbol, within) in symbols.iter_mut().zip(within) {
+            let row = row_of(symbol.line);
+            let seen = lensed.rows.get(row as usize).is_some_and(|r| r.line == symbol.line && r.part != Part::Fold);
+            let last = row_of(symbol.body_end.saturating_sub(1).max(symbol.line));
+            let start = shown_starts.get(row as usize).copied();
+            symbol.name_start = match (seen && symbol.name_start != u32::MAX, start) {
+                (true, Some(start)) => start + within,
+                _ => u32::MAX,
+            };
+            (symbol.line, symbol.body_end) = (row, last.max(row) + 1);
+        }
+        (file.analysis.symbols, file.analysis.impl_traits) = (symbols, Vec::new());
+        (file.names, file.name_at, file.implemented) =
+            (real.names.clone(), real.name_at.clone(), real.implemented.clone());
+        file.stamp = real.stamp;
+        let numbered = |row: &crate::lens::Row| if row.part == Part::Fold { 0 } else { row.line + 1 };
+        file.numbers = Some(lensed.rows.iter().map(numbered).collect());
+        Some((file, lensed, plain))
+    }
+
+    pub fn put_file(&mut self, index: usize, file: SourceFile) -> SourceFile {
+        let old = std::mem::replace(&mut self.files[index], file);
+        self.total_lines = self.total_lines + self.files[index].line_count() - old.line_count();
+        if let Some(kept) = self.kept_deps.get_mut(index) {
+            *kept = None;
+        }
+        if self.stale.iter().all(|(at, _)| *at != index) {
+            let mut husk = SourceFile::with_text(old.rel_path.clone(), String::new(), Vec::new(), 0);
+            husk.analysis.symbols = old.analysis.symbols.clone();
+            (husk.names, husk.name_at, husk.implemented) =
+                (old.names.clone(), old.name_at.clone(), old.implemented.clone());
+            self.stale.push((index, husk));
+        }
+        old
+    }
+
     pub fn reindex_symbols(&mut self) -> Vec<usize> {
         let stale = std::mem::take(&mut self.stale);
         for (index, old) in &stale {
@@ -1405,6 +1475,31 @@ mod tests {
         repo.replace_source(at, "only this\nand this", &ScanOptions::default());
         assert_eq!(repo.trim_text(0), repo.trim_text(0), "nothing left to let go");
         assert_eq!(repo.files[at].line(1), "and this", "text given by hand is all there is: it stays");
+    }
+
+    #[test]
+    fn the_classes_lens_shows_members_and_puts_the_file_back() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut repo = scan(root, &ScanOptions::default(), None);
+        let at = repo.file_index("src/lens.rs").unwrap();
+        let (lines, symbols) = (repo.files[at].line_count(), repo.files[at].analysis.symbols.len());
+        let (shown, lensed, plain) = repo.lensed_file(at, &ScanOptions::default()).expect("lens.rs has types");
+        assert_eq!(plain.lines().count(), lines);
+        assert!(shown.line_count() < lines / 2, "{} of {lines} lines", shown.line_count());
+        assert_eq!(shown.line_count(), lensed.rows.len());
+        assert_eq!(shown.numbers.as_ref().map(|n| n.len()), Some(lensed.rows.len()));
+        let lens_fn = shown.analysis.symbols.iter().position(|s| s.name_start != u32::MAX && s.line > 0);
+        let named = lens_fn.map(|i| (shown.symbol_name(i).to_string(), shown.analysis.symbols[i]));
+        let (name, symbol) = named.expect("a symbol is still named");
+        assert!(shown.line(symbol.line as usize).contains(&name), "{name} sits on its row");
+        let real = repo.put_file(at, shown);
+        assert_eq!(real.line_count(), lines);
+        assert!(repo.lensed_file(at, &ScanOptions::default()).is_none(), "a shown file is not lensed again");
+        repo.reindex_symbols();
+        let shown = repo.put_file(at, real);
+        assert_eq!((repo.files[at].line_count(), repo.files[at].analysis.symbols.len()), (lines, symbols));
+        assert!(shown.numbers.is_some());
+        repo.reindex_symbols();
     }
 
     #[test]

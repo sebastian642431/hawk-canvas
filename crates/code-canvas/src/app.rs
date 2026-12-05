@@ -32,11 +32,14 @@ mod disk_looks;
 mod find_bar;
 mod folder_links;
 mod github_sync;
+mod hot_exit;
+mod plan_cards;
 mod sharing;
 mod tabs;
 mod term_steps;
 mod trust;
 mod version_hints;
+mod web;
 
 struct Gfx {
     renderer: Renderer,
@@ -56,6 +59,14 @@ impl Gfx {
     fn gpu(&self) -> crate::page::Gpu<'_> {
         crate::page::Gpu { renderer: &self.renderer, device: &self.device, queue: &self.queue }
     }
+}
+
+fn recent_of(saved: &Session) -> Vec<PathBuf> {
+    let mut recent = saved.recent.clone();
+    if recent.is_empty() {
+        recent = saved.workspace.iter().map(|known| known.path.clone()).take(session::RECENT_FOLDERS).collect();
+    }
+    recent
 }
 
 fn key_name(key: &Key) -> Option<String> {
@@ -182,6 +193,7 @@ impl Spot {
 type Awaited = (PathBuf, Option<Spot>);
 
 const WHEEL_NOTCH: f32 = 110.0;
+const MIN_WINDOW: [f64; 2] = [720.0, 420.0];
 const LONG_LINE_STILL: Duration = Duration::from_millis(150);
 
 fn can_show(size: winit::dpi::PhysicalSize<u32>) -> bool {
@@ -251,7 +263,8 @@ pub struct App {
     unfollowed: HashMap<String, (PathBuf, String)>,
     script: Option<Script>,
     exit_requested: bool,
-    exit_confirmed: bool,
+    hot: hot_exit::HotExit,
+    recent: Vec<PathBuf>,
     resize_edge: Option<ResizeDirection>,
     session_dirty: bool,
     last_save: Instant,
@@ -315,11 +328,13 @@ pub struct App {
     github: github_sync::GitHub,
     peeking: bool,
     still: Still,
+    web: web::WebState,
     commit_from: Option<Place>,
     sharing: sharing::Sharing,
     workspace: Vec<session::Known>,
     frame_all_when_read: bool,
     agents: crate::agents::Agents,
+    plans: plan_cards::Plans,
     agent_followed: Option<(u64, Option<u32>)>,
     claude_checked: Option<Instant>,
     claude_offer_due: Option<Instant>,
@@ -423,7 +438,8 @@ impl App {
             unfollowed: HashMap::new(),
             script: Script::from_env(),
             exit_requested: false,
-            exit_confirmed: false,
+            hot: Default::default(),
+            recent: recent_of(&saved),
             resize_edge: None,
             session_dirty: false,
             last_save: Instant::now(),
@@ -489,6 +505,7 @@ impl App {
             github: Default::default(),
             peeking: false,
             still: Default::default(),
+            web: Default::default(),
             commit_from: None,
             sharing: Default::default(),
             workspace: saved.workspace.clone(),
@@ -496,6 +513,7 @@ impl App {
             trust_asked: HashSet::new(),
             frame_all_when_read: false,
             agents: crate::agents::Agents::listen(),
+            plans: plan_cards::Plans::default(),
             agent_followed: None,
             claude_checked: None,
             claude_offer_due: Some(Instant::now() + Duration::from_secs(6)),
@@ -522,6 +540,12 @@ impl App {
 
     fn viewport(&self) -> [f32; 2] {
         self.gfx.as_ref().map(|g| [g.config.width as f32, g.config.height as f32]).unwrap_or([1.0, 1.0])
+    }
+
+    fn window_shown(&self) -> bool {
+        self.gfx
+            .as_ref()
+            .is_some_and(|g| g.window.is_minimized() != Some(true) && can_show(g.window.inner_size()) && !self.occluded)
     }
 
     fn request_redraw(&self) {
@@ -673,6 +697,7 @@ impl App {
             consoles: self.ui.console.saved(),
             tabs,
             tab,
+            recent: self.recent.clone(),
         });
     }
 
@@ -893,6 +918,7 @@ impl App {
         self.pages.push(page);
         self.switch_to(self.pages.len() - 1);
         self.know_folders();
+        session::remember_recent(&mut self.recent, &self.pages[self.active].root);
     }
 
     fn know_folders(&mut self) {
@@ -1006,6 +1032,17 @@ impl App {
             self.open_folder(path, None);
             self.save_session();
         }
+    }
+
+    fn open_recent(&mut self, path: PathBuf) {
+        if !path.is_dir() {
+            self.recent.retain(|known| *known != path);
+            let text = format!("{} is not there any more.", path.display());
+            self.ext.notice(ext::Level::Warn, "Files", text);
+            return;
+        }
+        self.open_folder(path, None);
+        self.save_session();
     }
 
     fn switch_to(&mut self, i: usize) {
@@ -1152,7 +1189,7 @@ impl App {
             match (at, file) {
                 (Some(spot), Some(file)) => {
                     let line = self.pages[*i].row_of(rel, spot.line);
-                    let (col, len) = (spot.col.min(u16::MAX as u32) as u16, spot.len.clamp(1, 400) as u16);
+                    let (col, len) = (spot.col, spot.len.clamp(1, 400));
                     let site = Site { file: file as u32, line, col, len };
                     self.frame_site(site);
                     if let Some(last) = spot.mark {
@@ -1341,6 +1378,7 @@ impl App {
             }
             false
         });
+        self.plan_files_changed(&batch.files);
         if batch.files.is_empty() && batch.git.is_empty() {
             return Vec::new();
         }
@@ -1362,6 +1400,7 @@ impl App {
             if skipped(&rel) {
                 continue;
             }
+            self.ui.markers.touch(now, self.pages[i].id, &rel);
             if self.sharing.session.is_some() {
                 self.sharing.touched.push((self.pages[i].id, rel.clone()));
             }
@@ -1467,7 +1506,7 @@ impl App {
                         }
                         continue;
                     }
-                    if self.changed_under.insert((page.id, rel.clone())) {
+                    if self.changed_under.insert((page.id, rel.clone())) && !self.ask_disk_changed(i, &rel) {
                         let text = format!(
                             "{rel} was changed by another program while it has changes not saved here. Saving will replace what that program wrote."
                         );
@@ -1669,6 +1708,9 @@ impl App {
 
     fn card_menu(&mut self, point: [f32; 2]) {
         self.ui.card_menu = None;
+        if self.web_menu(point) {
+            return;
+        }
         let scale = self.scale();
         let bare = |me: &mut App| {
             me.ui.card_menu = Some(ui::CardMenu {
@@ -1681,6 +1723,7 @@ impl App {
                 untracked: false,
                 place: None,
                 nothing_open: me.pages.is_empty(),
+                docs: None,
             });
             me.request_redraw();
         };
@@ -1709,6 +1752,7 @@ impl App {
                 untracked: false,
                 place: None,
                 nothing_open: false,
+                docs: None,
             });
             return self.request_redraw();
         };
@@ -1716,11 +1760,16 @@ impl App {
         let change = page.git.as_ref().and_then(|git| git.change(&f.rel_path));
         let readable = Lod::for_zoom(page.camera.zoom) == Lod::Text;
         let index_shown = page.diff_side(&f.rel_path) == Some(crate::page::DiffSide::Staged);
-        let row = n.cell_at(world, f.line_count()).filter(|_| readable && page.showing.is_none() && !index_shown);
-        let row = row.map(|(row, _)| row);
+        let cell = n.cell_at(world, f.line_count()).filter(|_| readable && page.showing.is_none() && !index_shown);
+        let row = cell.map(|(row, _)| row);
+        let col = cell.map_or(0, |(_, col)| col as usize);
         let line = row.and_then(|row| match page.rows(&f.rel_path) {
             Some(rows) => rows.get(row as usize).filter(|row| row.kind != crate::git::RowKind::Gap).map(|row| row.line),
             None => Some(row),
+        });
+        let docs = line.and_then(|line| {
+            let line = line as usize;
+            crate::docs::in_manifest(&f.name, f.text(), line).or_else(|| crate::docs::at(&f.name, f.line(line), col))
         });
         let changed_here = |line: &u32| {
             let Some(change) = change.filter(|change| !change.unsaved) else { return false };
@@ -1738,6 +1787,7 @@ impl App {
             untracked: change.is_some_and(|change| change.change == crate::git::Change::Untracked),
             place: None,
             nothing_open: false,
+            docs,
         });
         self.request_redraw();
     }
@@ -2372,6 +2422,7 @@ impl App {
     }
 
     fn save_file(&mut self, index: usize, rel: &str, format: bool) -> bool {
+        self.tidy_for_save(index, rel);
         let Some((path, text)) = self.to_write(index, rel) else { return false };
         let written = crate::files::write_atomic(&path, text.as_bytes());
         let saved = self.wrote(index, rel, &path, &text, written, format);
@@ -2379,6 +2430,17 @@ impl App {
             page.refresh_git();
         }
         saved
+    }
+
+    fn tidy_for_save(&mut self, index: usize, rel: &str) {
+        let (trim, newline) = (self.ui.prefs.trim_trailing_whitespace, self.ui.prefs.insert_final_newline);
+        if !trim && !newline {
+            return;
+        }
+        let Some(page) = self.pages.get_mut(index).filter(|page| page.shared.is_none()) else { return };
+        if let Some(editor) = page.editors.get_mut(rel).filter(|editor| editor.dirty) {
+            editor.tidy(trim, newline);
+        }
     }
 
     fn to_write(&self, index: usize, rel: &str) -> Option<(PathBuf, String)> {
@@ -2449,6 +2511,7 @@ impl App {
                 }
                 continue;
             }
+            self.tidy_for_save(index, &rel);
             if let Some((path, text)) = self.to_write(index, &rel) {
                 writes.push((index, rel, path, text));
             }
@@ -2555,28 +2618,13 @@ impl App {
     }
 
     fn confirm_exit(&mut self) -> bool {
-        let unsaved = self.unsaved();
-        if unsaved.is_empty() || self.exit_confirmed {
-            return true;
+        if self.ui.prefs.autosave && self.typed.take().is_some() {
+            let mut unsaved = self.unsaved();
+            unsaved.extend(self.share_unsaved());
+            self.save_some(unsaved, false, true);
         }
-        if self.ui.ask.as_ref().is_none_or(|ask| ask.about != ui::Asked::Exit) {
-            let (title, text) = match unsaved.len() {
-                1 => ("Save the changes before closing?".to_string(), "One file has changes that are not saved."),
-                n => {
-                    (format!("Save the changes to {n} files before closing?"), "They have changes that are not saved.")
-                }
-            };
-            let mut ask = ui::Ask::new(ui::Asked::Exit, &title, format!("{text} Without saving they are lost."))
-                .choice("Save and close", ui::ChoiceLook::Main, ui::Answer::Yes)
-                .choice("Close without saving", ui::ChoiceLook::Plain, ui::Answer::Other)
-                .choice("Cancel", ui::ChoiceLook::Plain, ui::Answer::Cancel);
-            ask.items = unsaved.into_iter().map(|(_, rel)| rel).collect();
-            ask.danger = false;
-            self.ui.ask = Some(ask);
-            self.ui.settings.open = false;
-            self.request_redraw();
-        }
-        false
+        self.write_backups();
+        true
     }
 
     fn answered(&mut self, about: ui::Asked, answer: ui::Answer) {
@@ -2640,6 +2688,7 @@ impl App {
                     None => self.ext.notice(ext::Level::Warn, "Source Control", "That folder is not open any more."),
                 }
             }
+            (ui::Asked::WebAddress { card, name }, ui::Answer::Yes) => self.web_address(card, &name),
             (ui::Asked::GitNamed { folder, what, name }, ui::Answer::Yes) => {
                 let Some(op) = what.op(&name) else { return };
                 match self.pages.iter().position(|page| page.root == folder) {
@@ -2667,19 +2716,8 @@ impl App {
                 self.share_op(if join { ui::ShareOp::Join } else { ui::ShareOp::Start });
                 self.ui.share.open = true;
             }
-            (ui::Asked::Exit, ui::Answer::Yes) => {
-                let unsaved = self.unsaved();
-                self.save_these(unsaved, false);
-                self.exit_requested = self.unsaved().is_empty();
-                if !self.exit_requested {
-                    self.restart_as = None;
-                }
-            }
-            (ui::Asked::Exit, ui::Answer::Other) => {
-                self.exit_confirmed = true;
-                self.exit_requested = true;
-            }
-            (ui::Asked::Exit, ui::Answer::Cancel) => self.restart_as = None,
+            (ui::Asked::Restore, answer) => self.restore_answered(answer),
+            (ui::Asked::DiskChanged { folder, path }, answer) => self.disk_changed_answered(folder, path, answer),
             (ui::Asked::Sync, ui::Answer::Yes) => self.sync_answered(true),
             (ui::Asked::Sync, ui::Answer::Other) => self.sync_answered(false),
             (ui::Asked::SyncInstall, answer) => self.sync_install_answered(answer),
@@ -2758,6 +2796,36 @@ impl App {
         self.request_redraw();
     }
 
+    fn editor_options(&self) -> crate::editor::Options {
+        let prefs = &self.ui.prefs;
+        crate::editor::Options {
+            tab_size: prefs.tab_size.clamp(1, 16) as usize,
+            insert_spaces: prefs.insert_spaces,
+            auto_close: prefs.auto_close,
+        }
+    }
+
+    fn line_command(&mut self, command: Command) {
+        let options = self.editor_options();
+        let Some(editor) = self.pages.get_mut(self.active).and_then(|page| page.editor_mut()) else { return };
+        editor.options = options;
+        let changed = match command {
+            Command::ToggleComment => editor.toggle_comment(),
+            Command::MoveLinesUp => editor.move_lines(false),
+            Command::MoveLinesDown => editor.move_lines(true),
+            Command::DuplicateLinesUp => editor.duplicate_lines(false),
+            Command::DuplicateLinesDown => editor.duplicate_lines(true),
+            Command::DeleteLines => editor.delete_lines(),
+            _ => false,
+        };
+        self.completion = None;
+        if changed {
+            self.after_edit();
+            self.keep_caret_visible();
+        }
+        self.request_redraw();
+    }
+
     fn edit_key(&mut self, event: &KeyEvent) -> bool {
         let cmd = (self.mods.control_key() && !self.mods.alt_key()) || self.mods.super_key();
         let shift = self.mods.shift_key();
@@ -2797,10 +2865,12 @@ impl App {
             }
         }
         let in_tab = self.ui.tabs.front().is_some();
+        let options = self.editor_options();
         let Some(page) = self.pages.get_mut(self.active) else { return false };
         let rows = if in_tab { None } else { page.edited_wrap() };
         let rows = rows.as_deref();
         let Some(editor) = page.editor_mut() else { return false };
+        editor.options = options;
         let mut changed = false;
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -2874,7 +2944,7 @@ impl App {
             },
             _ => match event.text.as_deref() {
                 Some(text) if !cmd && !text.chars().any(char::is_control) => {
-                    editor.insert(text);
+                    editor.type_text(text);
                     changed = true;
                 }
                 _ => return false,
@@ -3115,7 +3185,11 @@ impl App {
         }
     }
 
-    fn follow_link(&mut self, url: &str) {
+    fn follow_link(&mut self, link: crate::webview::Link) {
+        let url = link.url.as_str();
+        if !link.outside && crate::web_card::allowed(url) && url != "about:blank" && self.open_web_card(url) {
+            return;
+        }
         match crate::media::file_of(url) {
             Some(file) => {
                 if !self.open_preview(&file) {
@@ -3380,6 +3454,7 @@ impl App {
         let Some(page) = self.pages.get_mut(self.active) else { return };
         let PageState::Ready(r) = &page.state else { return };
         let Some((p, exact)) = r.layout.anchor(&site) else { return };
+        log::info!("flying to {}:{}", r.repo.files[site.file as usize].rel_path, site.line + 1);
         let z = if exact { page.camera.zoom.max(1.25 * s) } else { page.camera.zoom };
         let (sx, sy) = (area.x + area.w * 0.3, area.y + area.h * 0.35);
         page.target = Some(Camera { center: [p[0] - (sx - vp[0] * 0.5) / z, p[1] - (sy - vp[1] * 0.5) / z], zoom: z });
@@ -3731,6 +3806,9 @@ impl App {
 
     fn on_canvas_click(&mut self, pos: [f32; 2]) {
         self.completion = None;
+        if self.web_click(pos) {
+            return;
+        }
         let vp = self.viewport();
         let mut unmarked = false;
         for page in &mut self.pages {
@@ -3917,7 +3995,8 @@ impl App {
         if in_tab && self.tab_key(event) {
             return;
         }
-        let before_editor = bound.is_some_and(|i| i.command.is_caret()) || (bound.is_some() && alt && !cmd);
+        let before_editor =
+            bound.is_some_and(|i| i.command.is_caret() || i.command.is_line_edit()) || (bound.is_some() && alt && !cmd);
         if !before_editor && self.edit_key(event) {
             return;
         }
@@ -3943,17 +4022,25 @@ impl App {
         }
     }
 
+    fn open_quick(&mut self, prefix: &str) {
+        self.ui.settings.open = false;
+        self.ui.quick = Some(QuickOpen { query: prefix.into(), focus: true, ..Default::default() });
+    }
+
     fn run_command(&mut self, command: Command) {
         self.ui.card_menu = None;
         match command {
             Command::Palette => {
                 self.ui.settings.open = false;
-                self.ui.quick = Some(QuickOpen { query: ">".into(), selected: 0, focus: true })
+                self.ui.quick = Some(QuickOpen { query: ">".into(), focus: true, ..Default::default() })
             }
             Command::GoToFile => {
                 self.ui.settings.open = false;
-                self.ui.quick = Some(QuickOpen { query: String::new(), selected: 0, focus: true })
+                self.ui.quick = Some(QuickOpen { focus: true, ..Default::default() })
             }
+            Command::GoToLine => self.open_quick(":"),
+            Command::GoToSymbol => self.open_quick("@"),
+            Command::GoToWorkspaceSymbol => self.open_quick("#"),
             Command::SearchInFiles => self.search_in_files(None),
             Command::Find => self.find(ui::FindOp::Open),
             Command::Replace => self.find(ui::FindOp::OpenReplace),
@@ -3990,6 +4077,12 @@ impl App {
             Command::NextOccurrence | Command::AllOccurrences | Command::CaretAbove | Command::CaretBelow => {
                 self.caret_command(command)
             }
+            Command::ToggleComment
+            | Command::MoveLinesUp
+            | Command::MoveLinesDown
+            | Command::DuplicateLinesUp
+            | Command::DuplicateLinesDown
+            | Command::DeleteLines => self.line_command(command),
             Command::GoToDefinition => self.go_to_definition(),
             Command::OpenFolder => self.pick_folder(),
             Command::CloseFolder if self.ui.tabs.front().is_some() => {
@@ -4019,7 +4112,15 @@ impl App {
         let chord = Chord::new(&k.key, k.ctrl, k.shift, k.alt);
         match self.ui.keys.command(&chord).map(Command::info) {
             Some(info) if info.scope != Scope::Canvas && info.command.reachable_from_a_page() => {
-                if matches!(info.command, Command::Palette | Command::GoToFile | Command::SearchInFiles) {
+                if matches!(
+                    info.command,
+                    Command::Palette
+                        | Command::GoToFile
+                        | Command::GoToLine
+                        | Command::GoToSymbol
+                        | Command::GoToWorkspaceSymbol
+                        | Command::SearchInFiles
+                ) {
                     self.webviews.focus_app();
                 }
                 self.run_command(info.command);
@@ -4057,8 +4158,10 @@ impl App {
                 self.show_folder(i);
             }
             Action::Tabs(op) => self.tab_op(op),
+            Action::Web(op) => self.web_op(op),
             Action::CloseTab(i) => self.close_folder(i, false),
             Action::OpenFolder => self.pick_folder(),
+            Action::OpenRecent(path) => self.open_recent(path),
             Action::Rescan => self.rescan(),
             Action::Fit => self.frame_every_folder(),
             Action::ZoomBy(f) => self.zoom_center(f),
@@ -4382,6 +4485,7 @@ impl App {
             Action::Share(op) => self.share_op(op),
             Action::Workspace(op) => self.workspace_op(op),
             Action::Agent(op) => self.agent_op(op),
+            Action::Plan(op) => self.plan_op(op),
             Action::Account(op) => self.account_op(op),
             Action::ToggleUi => {
                 self.ui.bare = !self.ui.bare;
@@ -4567,6 +4671,12 @@ impl App {
                 self.request_redraw();
             }
             Action::ShowDeleted { path, staged } => self.show_deleted(&path, staged),
+            Action::ClassesLens(on) => {
+                if let Some(page) = self.pages.get_mut(self.active) {
+                    page.set_classes(on);
+                }
+                self.request_redraw();
+            }
             Action::SetOnlyChanged(on) => {
                 if let Some(page) = self.pages.get_mut(self.active) {
                     page.only_changed = on;
@@ -4681,9 +4791,10 @@ impl App {
     }
 
     fn run_script(&mut self) -> bool {
+        let shown = self.window_shown();
         let Some(script) = self.script.as_mut() else { return false };
         let busy = self.pages.get(self.active).is_some_and(|p| p.is_loading() || p.target.is_some() || !p.framed);
-        if busy || !self.ui_events.is_empty() {
+        if shown && (busy || !self.ui_events.is_empty()) {
             self.request_redraw();
             return true;
         }
@@ -4776,11 +4887,12 @@ impl App {
             Step::Lens(arg) => self.script_lens(&arg),
             Step::Versions(arg) => self.script_versions(&arg),
             Step::Tree(arg) => self.script_tree(&arg),
+            Step::Web(arg) => self.script_web(&arg),
             Step::Answer(choice) => {
                 let asked = self.ui.ask.as_ref().and_then(|ask| {
                     let said = ask.choices.iter().find(|(label, ..)| label.eq_ignore_ascii_case(&choice))?;
                     let mut about = ask.about.clone();
-                    if let ui::Asked::GitNamed { name, .. } = &mut about {
+                    if let ui::Asked::GitNamed { name, .. } | ui::Asked::WebAddress { name, .. } = &mut about {
                         *name = ask.typed.clone();
                     }
                     Some((about, said.2))
@@ -4873,6 +4985,16 @@ impl App {
                 self.after_edit();
                 self.update_completion();
                 self.ask_completion();
+            }
+            Step::Typed(text) => {
+                let options = self.editor_options();
+                if let Some(e) = self.pages.get_mut(self.active).and_then(|p| p.editor_mut()) {
+                    e.options = options;
+                    for c in text.chars() {
+                        e.type_text(&c.to_string());
+                    }
+                }
+                self.after_edit();
             }
             Step::Key(name)
                 if self.completion.is_some() && matches!(name.as_str(), "up" | "down" | "enter" | "tab" | "escape") =>
@@ -4996,6 +5118,7 @@ impl App {
                 let (what, on) = arg.split_once(' ').unwrap_or((arg.as_str(), "on"));
                 match what {
                     "all" => self.ui.deps.all = on == "on",
+                    "cycles" => self.ui.deps.cycles = on == "on",
                     "selected" => self.ui.deps.selected = on == "on",
                     "arrange" => self.apply(Action::Arrange(on == "on")),
                     "order" => {
@@ -5032,7 +5155,7 @@ impl App {
                 self.ui.open_folder_menu = true;
             }
             Step::Zoom(f) => self.apply(Action::ZoomBy(f)),
-            Step::Quick(text) => self.ui.quick = Some(QuickOpen { query: text, selected: 0, focus: true }),
+            Step::Quick(text) => self.ui.quick = Some(QuickOpen { query: text, focus: true, ..Default::default() }),
             Step::Updates => self.apply(Action::CheckUpdates),
             Step::Focus(what) => match what.as_str() {
                 "page" => self.webviews.focus_page(),
@@ -5048,11 +5171,14 @@ impl App {
             }
             Step::Resize(w, h) => {
                 if let Some(g) = &self.gfx {
-                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                    let least =
+                        LogicalSize::new(MIN_WINDOW[0], MIN_WINDOW[1]).to_physical::<u32>(g.window.scale_factor());
+                    let size = winit::dpi::PhysicalSize::new(w.max(least.width), h.max(least.height));
+                    let _ = g.window.request_inner_size(size);
                 }
             }
             Step::Palette(text) => {
-                self.ui.quick = Some(QuickOpen { query: format!(">{text}"), selected: 0, focus: true })
+                self.ui.quick = Some(QuickOpen { query: format!(">{text}"), focus: true, ..Default::default() })
             }
             Step::Maximize => self.apply(Action::ToggleMaximize),
             Step::Ui(what) => {
@@ -5306,6 +5432,25 @@ impl App {
                 }
                 self.last_input = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or(self.last_input);
             }
+            Step::Rewrite(what) => {
+                let (rel, text) = what.split_once(' ').unwrap_or((what.as_str(), ""));
+                let file = self.pages.get(self.active).map(|page| page.root.join(rel));
+                let text = text.replace("\\n", "\n");
+                let mut body: Vec<u8> = Vec::new();
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find("\\x") {
+                    body.extend_from_slice(&rest.as_bytes()[..at]);
+                    let byte = rest.get(at + 2..at + 4).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                    body.push(byte.unwrap_or(b'?'));
+                    rest = rest.get(at + 4..).unwrap_or("");
+                }
+                body.extend_from_slice(rest.as_bytes());
+                body.push(b'\n');
+                if file.is_none_or(|file| std::fs::write(file, body).is_err()) {
+                    log::warn!("script: cannot rewrite '{rel}'");
+                }
+                self.last_input = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or(self.last_input);
+            }
             Step::Remove(rel) => {
                 let file = self.pages.get(self.active).map(|page| page.root.join(&rel));
                 if file.is_none_or(|file| std::fs::remove_file(file).is_err()) {
@@ -5498,6 +5643,7 @@ impl App {
                 None => log::warn!("script: no canvas is shown yet"),
             },
             Step::Trust => self.apply(Action::TrustFolders),
+            Step::Plan(said) => self.script_plan(&said),
             Step::Churn => self.script_churn(),
             Step::Quit => self.exit_requested = true,
         }
@@ -5552,6 +5698,9 @@ impl App {
                 self.ext.notice(ext::Level::Warn, "Console", why);
             }
             None => {}
+        }
+        if std::mem::take(&mut self.ui.console.printed) {
+            self.request_redraw();
         }
         self.console_cards();
         self.startup_asks();
@@ -5619,7 +5768,9 @@ impl App {
         if !self.changed_under.is_empty() {
             self.settle_changed_under();
         }
+        self.hot_exit_tick();
         busy |= self.poll_agents();
+        self.poll_plan();
         if self.claude_offer_due.is_some_and(|due| due <= Instant::now()) {
             self.claude_offer_due = None;
             self.offer_claude();
@@ -5716,6 +5867,7 @@ impl App {
             self.pages.iter().filter(|p| !p.is_waiting()).map(|p| (p.root.clone(), !p.only)).collect();
         self.watcher.set_folders(&folders);
         if let Some(batch) = self.watcher.poll() {
+            self.web_changed(&batch.files);
             self.on_disk_changes_later(batch);
             changed = true;
         }
@@ -5785,9 +5937,10 @@ impl App {
             self.cursor = at;
             self.wheel(moved, at, wheel.ctrl, wheel.shift);
         }
-        for url in self.webviews.take_links() {
-            self.follow_link(&url);
+        for link in self.webviews.take_links() {
+            self.follow_link(link);
         }
+        self.web_events();
         self.poll_updates();
         for id in std::mem::take(&mut self.versions_due) {
             self.read_dependencies(id);
@@ -6228,8 +6381,12 @@ impl App {
         self.paint_grammars();
         self.share_view();
         self.agents_view();
+        self.plan_view();
         self.know_folders();
         self.ui.workspace = self.workspace_rows();
+        if self.ui.recent != self.recent {
+            self.ui.recent = self.recent.clone();
+        }
         let mut travelling = false;
         for page in &mut self.pages {
             if let Some(t) = page.target {
@@ -6248,6 +6405,7 @@ impl App {
         self.place_pictures();
         self.place_card_button();
         self.place_doodles();
+        self.place_web();
         let asked = self.ui.ask.as_ref().and_then(|ask| ask.preview.clone());
         self.ui.ask_picture = match &asked {
             Some(ui::Preview::Picture(file)) => self.pictures.get(file),
@@ -6354,6 +6512,7 @@ impl App {
             places.extend(player.map(|at| (crate::media::PLAYER.to_string(), at, None)));
             let peek = self.ui.ask_page.filter(|_| self.peeking);
             places.extend(peek.map(|at| (crate::media::PEEK.to_string(), scaled(&at), None)));
+            places.extend(self.web_places().into_iter().map(|(handle, at)| (handle, at, None)));
             let (area, far) = (self.canvas, 1.0e6);
             let beyond = [
                 Rect::new(area.x - far, -far, far, 2.0 * far),
@@ -6366,7 +6525,7 @@ impl App {
                 .map(|(handle, at, place)| {
                     let covers = ui::covers_of(&self.ui.covers, &self.ui.card_places, *place);
                     let mut covers: Vec<Rect> = covers.iter().map(scaled).collect();
-                    if handle == crate::media::PLAYER {
+                    if handle == crate::media::PLAYER || crate::web_card::of_handle(handle).is_some() {
                         covers.extend(beyond);
                     } else if handle == crate::media::PEEK {
                         covers.clear();
@@ -6443,7 +6602,8 @@ impl App {
                         page.curves_dirty = true;
                     }
                     if page.curves_dirty || self.curves_for != Some(page.id) {
-                        let curves = overlay::build_curves(page, &filters, &self.ui.deps, s);
+                        let mut curves = overlay::build_curves(page, &filters, &self.ui.deps, s);
+                        curves.extend(self.plans.curves(&page.root, s));
                         g.renderer.set_curves(&g.device, &g.queue, &curves);
                         page.curves_dirty = false;
                         self.curves_for = Some(page.id);
@@ -6695,7 +6855,7 @@ impl ApplicationHandler for App {
             .with_inner_size(LogicalSize::new(size[0] as f64, size[1] as f64))
             .with_position(winit::dpi::PhysicalPosition::new(place.position[0], place.position[1]))
             .with_maximized(self.start_maximized)
-            .with_min_inner_size(LogicalSize::new(720.0, 420.0))
+            .with_min_inner_size(LogicalSize::new(MIN_WINDOW[0], MIN_WINDOW[1]))
             .with_decorations(false)
             .with_active(!quiet_window())
             .with_window_icon(crate::icon::window_icon());
@@ -7040,7 +7200,6 @@ impl ApplicationHandler for App {
                 if let Err(e) = std::process::Command::new(&program).spawn() {
                     log::error!("the new version did not start ({}): {e}", program.display());
                     self.exit_requested = false;
-                    self.exit_confirmed = false;
                     let old = program.with_extension("old.exe");
                     let text = format!(
                         "The new version was installed but did not start ({e}). This one keeps running; the one before it is kept as {}.",
@@ -7066,17 +7225,18 @@ impl ApplicationHandler for App {
         let working = self.poll_background();
         let scripting = self.run_script();
         let loading = self.pages.iter().any(|p| p.is_loading());
-        let progressing = loading || working || scripting;
+        let progressing = loading || working;
         let tick_every = Duration::from_millis(100);
-        let shown = self.gfx.as_ref().is_some_and(|g| {
-            g.window.is_minimized() != Some(true) && can_show(g.window.inner_size()) && !self.occluded
-        });
+        let shown = self.window_shown();
         let tick = (progressing && shown).then(|| self.last_tick + tick_every);
+        let step_due =
+            self.script.as_ref().filter(|_| scripting).map(|s| s.not_before.max(now + Duration::from_millis(16)));
         let notice = self.ext.next_notice_change();
-        let wake = [self.next_repaint, tick, notice].into_iter().flatten().min();
+        let wake = [self.next_repaint, tick, notice, self.hot.wake, step_due].into_iter().flatten().min();
         let look_again = self.own_build.is_some().then(|| self.build_checked + Duration::from_secs(5));
         let churn_again = self.churn.is_busy().then(|| now + Duration::from_secs(5));
-        let wake = [wake, look_again, churn_again].into_iter().flatten().min();
+        let marker_ends = self.ui.markers.next_expiry();
+        let wake = [wake, look_again, churn_again, marker_ends].into_iter().flatten().min();
         if progressing && shown && now >= self.last_tick + tick_every {
             self.last_tick = now;
             let seen = self.pages.iter().fold(0u64, |acc, p| match &p.state {
@@ -7087,7 +7247,7 @@ impl ApplicationHandler for App {
                     .wrapping_add(progress.loaded.load(std::sync::atomic::Ordering::Relaxed) as u64),
                 _ => acc,
             });
-            if seen != self.progress_seen || working || scripting {
+            if seen != self.progress_seen || working {
                 self.progress_seen = seen;
                 self.request_redraw();
             }

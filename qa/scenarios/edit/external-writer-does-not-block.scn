@@ -2,10 +2,7 @@ title: A log file written ten times a second does not hold back another file cha
 folders: edit-odd
 limit: 40
 forbid-log: cannot edit
-expect-file: edit-odd/a.txt :: (?-i)\AXfirst of a
-second of a
-appended outside
-\z
+expect-file: edit-odd/a.txt :: (?-i)\AXfirst of a\nsecond of a\nappended outside\n\z
 
 wait 3000
 goto a.txt

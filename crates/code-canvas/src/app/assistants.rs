@@ -187,6 +187,18 @@ impl App {
 
     pub(super) fn poll_agents(&mut self) -> bool {
         let mut changed = self.agents.poll();
+        if changed {
+            let now = Instant::now();
+            for at in 0..self.agents.list.len() {
+                let agent = &self.agents.list[at];
+                if agent.doing != Doing::Editing || !self.ui.markers.agent_moved(&agent.key, agent.moved) {
+                    continue;
+                }
+                if let Some((index, rel)) = self.agent_file(agent) {
+                    self.ui.markers.touch(now, self.pages[index].id, &rel);
+                }
+            }
+        }
         for at in 0..self.agents.list.len() {
             let agent = &self.agents.list[at];
             let (Some(wanted), None, true) = (&agent.find, agent.lines, agent.at.elapsed() < LOOKED_FOR) else {
@@ -390,6 +402,18 @@ impl App {
                 followed,
             });
         }
+        self.ui.markers.expire(Instant::now());
+        let cards = match self.pages.get(self.active) {
+            Some(page) => {
+                let rels: Vec<String> =
+                    self.ui.markers.live(Instant::now(), page.id).map(|marker| marker.rel.clone()).collect();
+                rels.into_iter()
+                    .filter_map(|rel| Some((rel.clone(), self.place((self.active, &rel), None)?.card)))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        self.ui.markers.cards = cards;
         self.ui.agent_trails = self.trails_view(&shown);
         self.ui.agents = views;
         self.ui.agent_marks = marks;

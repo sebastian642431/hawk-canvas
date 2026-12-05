@@ -52,6 +52,7 @@ pub enum ConsoleOp {
     Default(String),
     Fill(Option<u64>),
     Profiles,
+    Preview(u64),
 }
 
 const COLOURS: [u8; 6] = [1, 2, 3, 4, 5, 6];
@@ -636,6 +637,13 @@ fn header(ui: &mut egui::Ui, st: &mut UiState, ext: &Extensions, actions: &mut V
                 }
                 if head_button(ui, codicon("trash"), "Kill the console", 24.0, false).0 {
                     actions.push(Action::Console(ConsoleOp::Kill(front)));
+                }
+                let local = front.and_then(|id| st.console.tab(id)?.term.as_ref()?.local);
+                if let (Some(tab), Some(local)) = (front, local) {
+                    let tip = format!("Open preview card for {}", local.url());
+                    if head_button(ui, codicon("globe"), &tip, 24.0, false).0 {
+                        actions.push(Action::Console(ConsoleOp::Preview(tab)));
+                    }
                 }
                 let tip = format!("Split the console ({keys})");
                 if head_button(ui, codicon("split-horizontal"), &tip, 24.0, false).0 {

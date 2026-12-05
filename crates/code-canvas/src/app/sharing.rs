@@ -692,6 +692,7 @@ impl App {
                     page.read_only = !writer;
                 }
                 self.workspace.retain(|known| known.path != root);
+                self.recent.retain(|known| *known != root);
                 self.share_agents_in();
             }
             Event::Agents(_) => self.share_agents_in(),

@@ -120,6 +120,7 @@ pub fn deps_panel(ui: &mut egui::Ui, st: &mut UiState, page: Option<&Page>, acti
             well(ui, |ui| {
                 check(ui, &mut st.deps.selected, "Edges of the selected file or folder", true, false);
                 check(ui, &mut st.deps.all, "Every edge, faint", true, false);
+                check(ui, &mut st.deps.cycles, "Import cycles in red, every one", deps.cycles > 0, false);
             });
             ui.add_space(4.0);
             legend(ui, Sample::Edge, "an import: the arrow points at the file imported");

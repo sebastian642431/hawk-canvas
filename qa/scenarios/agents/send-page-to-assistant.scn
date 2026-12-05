@@ -1,0 +1,24 @@
+title: The text of a live web page card is pasted, with its address, into a console that runs an assistant, never followed by Enter, and a curve joins the two cards; a console that is no assistant is not offered
+folders: rust-small
+web: on
+expect-log: console: .*bash.* in .*rust-small
+expect-log: a web page is live: web-page
+expect-log: the text of a web page was pasted into an assistant: \d+ bytes
+expect-file: rust-small\pasted-page.txt :: Page: http://127\.0\.0\.1:\d+/index\.html
+expect-file: rust-small\pasted-page.txt :: A page served on this computer
+forbid-log: WARN.*script
+forbid-log: script: web send: no card in focus or no assistant console
+forbid-log: console: .* did not start
+
+wait 3000
+console claude() { printf '\033[?2004h'; cat > pasted-page.txt; }
+wait 1500
+console claude
+wait 2500
+web open {WEB}/index.html
+wait 4500
+web send
+wait 3000
+mark the-page-text-in-the-assistant-with-a-curve
+wait 500
+quit

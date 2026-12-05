@@ -2510,6 +2510,64 @@ app's own tokenizer does not know (`Lang::Plain`), or every language with
 - `RelFilters`: outgoing calls start at opacity 0.45, being usually the noisiest
   kind.
 
+### crates/code-canvas/src/plan.rs, app/plan_cards.rs, ui/plan.rs
+
+Plan cards: a graph of tasks for the user's own assistants (Claude Code or
+Codex, whichever CLI is on PATH), drawn as cards on the canvas left of the
+folder's files.
+
+- **The file is the plan.** `.hawk/plan.json` in the folder: `{"tasks": [...]}`,
+  each task with `id`, `title`, `prompt` (the title is asked when empty),
+  `assistant` (`claude` or `codex`, left out when `claude`), `parent`,
+  `depends_on` and `status` (`waiting`, `working`, `needs_you`, `done`). It can
+  be written by hand; the watcher reloads it. `Plan::tidy` makes any file whole:
+  missing or doubled ids get `t<n>`, an unknown assistant becomes `claude`, a
+  task waiting for itself or doubled waits are dropped, at most `MOST` (200)
+  tasks. A file that cannot be read keeps the last good plan and shows why
+  under the header.
+- **Status moves through `Status::after(Event)` only.** Started: waiting or
+  needs-you to working. Asked or stopped: working to needs-you. Resumed:
+  needs-you to working. Finished: anything to done. Reset: anything to waiting.
+  Anything else changes nothing. A task working with nothing running (after a
+  restart, or a file edited by hand) is needs-you (`Plan::settle`).
+- **Ready** = waiting and every task in `depends_on` done; an id that is not in
+  the plan counts as not done, so a typo holds the task back instead of
+  starting it early. "Waiting k/n" and "unblocks N" (tasks not done that wait
+  for it) come from the same data.
+- **Nothing starts by itself.** Run is per board and in memory only: a plan
+  cloned with a repository or written by someone else starts nothing until the
+  user presses Run (or Start now on one card). Run is refused in a folder not
+  trusted, and in a shared one (a guest's folder). At most `AT_ONCE` (4) tasks
+  work at the same time. A task that fails to start turns needs-you and pauses
+  the board, so it is told once and not retried every poll.
+- **Starting one** opens a console tab (the Console card, named after the task)
+  in the folder and runs the assistant there with the prompt as its one
+  argument: the user sees it, answers it and signs in with their own account.
+  An npm `.cmd`/`.bat` shim is run as `cmd /d /c call <shim> <prompt>` with
+  `"%!^&|<>` and line breaks taken out of the prompt (`safe_for_cmd`), so a
+  prompt cannot run commands of its own; a real program gets the prompt as is.
+- **Needs you** comes from two places: the console ended (the assistant
+  stopped), or the assistant followed on the canvas (`agents.rs`, hooks or
+  Codex sessions) waits. A followed assistant is tied to the task whose prompt
+  contains what it says it was asked (`same_request`, letters and digits only,
+  so the cmd clean-up and the 48-character brief still match) and that works in
+  the same folder; it working again makes the task working again.
+- **Drawing.** The board's place is computed from the folder's extent
+  (`BOARD_GAP` left of it), columns by depth (`depends_on` and `parent`; a
+  cycle stops after n passes), so edges run left to right. Edges go through
+  the canvas curve renderer with the folder's curves (`Plans::curves`, added to
+  `overlay::build_curves`' list): parent to child solid, "blocks" dashed with an
+  arrow; grey, accent into a working card, the warning colour (solid) into a
+  needs-you one. Cards are egui on the canvas painter, scaled with the zoom;
+  below 30 points high a card is only a coloured box. Clicking a card opens an
+  inline editor (no dialog): title, prompt, assistant, waits for, part of,
+  Start now, Mark done, Back to waiting, Console, Delete (asks once more inside
+  the editor). The header (fixed size) has Run/Pause, + Task and hide; the
+  toolbar's workflow button shows or hides the board of the folder in front.
+- Per frame the work is the plan's size (at most 200 tasks), never the
+  repository's; the file is read only when the watcher reports it or once per
+  opened folder.
+
 ### crates/code-canvas/src/paths.rs
 
 - A path is offered for completion when the caret is inside quotes (`"`, `'` or
@@ -2571,10 +2629,18 @@ Scripted driving, for tests and demos that must not touch the real mouse or
 keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-- Steps are separated by `;` and run in order. The table below is every step
+- Steps are separated by `;` and run in order, or one per line when the text has a
+  line break; then a `;` belongs to its step (`console node -e "a();b()"`).
+  `qa/run.ps1` passes one step per line. The table below is every step
   `parse_step` knows.
 - `App::run_script` runs the next step only when the active page has finished
-  loading, the camera has no target left, and the page has been framed.
+  loading, the camera has no target left, and the page has been framed. While the
+  window cannot draw (minimised, smaller than `can_show`, occluded) it does not wait
+  for frames that will not come.
+- `about_to_wait` wakes at `Script::not_before` for the next step and does not
+  redraw while a script only waits: a step asks for a frame after it runs, so a
+  script waiting draws nothing (canvas/idle-no-frames.scn) and one in a minimised
+  window still reaches its `restore` and `quit`.
 - `Script::next` leaves 120 ms between steps so each one draws. `wait` steps are
   consumed there.
 
@@ -2616,6 +2682,7 @@ keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" 
 | `tool` | `tool move\|edit\|draw\|rub\|clear\|colour <n>\|width <n>` | The pointer (`edit`), the hand (`move`) or the pencil (`draw`) of the toolbar; `rub` is the pencil rubbing out, `clear` takes away everything drawn, `colour` and `width` pick one of the pencil's by its place. `edit <path>` puts a caret whatever the tool is. |
 | `diff` | `diff on\|off\|split\|together\|fold\|unfold`, `diff around <lines>` | Show what changed inside the changed files: removed lines above the new ones or old and new side by side, with or without the unchanged lines folded, and how many of them stay around a change. |
 | `agent` | `agent <JSON of an event>`, `agent <name>` | What an assistant would send, as if it had arrived (a relative `path` is of the folder in front, such as a guest's shared one); or follow the one with that name. |
+| `plan` | `plan show`, `hide`, `run`, `pause`, `start <id>`, `done <id>`, `reset <id>`, `add <title>`, `assistant <program>` | Plan cards of the folder in front. `assistant` makes a program (relative to the folder) play every assistant the plan starts, as QA's fake one; `add` adds a task asked of `claude`. |
 | `workspace` | `workspace put\|off\|forget <folder>`, `workspace all` | Put a folder of the workspace on the canvas, take it off, forget it, or put them all. |
 | `share` | `share start [writers]`, `share stop`, `share relay [<address>]`, `share join <invitation> [name]`, `share follow\|writer\|reader <name>`, `share unfollow`, `share panel [close]` | Share the session or join one, follow someone, let someone edit or only look. `share relay` sets the relay the next `share start` goes through (none: share directly). |
 | `theme` | `theme <key or name>`, `theme save <name>` | Change the theme: a built-in one, one of an installed extension or one of yours. `save` saves the colours on screen as a theme of yours and switches to it. |
@@ -2644,6 +2711,7 @@ keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" 
 | `remove` | `remove <path>` | Delete a file behind the app's back. |
 | `renamed` | `renamed <path> <new path>` | Rename (or move) a file behind the app's back. |
 | `count` | `count` | Logs "script: N files on the canvas, M cards", then whether the layout, the symbol index and the dependencies are what building them again gives ("script: not what building again gives: …" with what differs). |
+| `web` | `web open <url>`, `web report`, `web click <css>`, `web focus <id>`, `web follow on\|off`, `web fit\|tidy\|close-branch\|close-children`, `web docs <path> <line> <col>`, `web preview [tab]`, `web device phone\|tablet\|desktop`, `web reload`, `web send` | Web page cards of the folder in front. `open` opens one in the middle of the canvas (logs "script: web open done\|refused"). `report` logs a line per card: "script: web card N of folder I parent None\|Some(P) live\|picture snapshot saved\|none follow true\|false url U title \"T\"". `click` clicks the first element a CSS selector finds in the live page of the card in focus (no `;` in it). `focus` puts a card in focus; `follow` sets its "Follow links here"; the rest are the trail tools on it. `report` also logs "script: web pin of card N is none\|file P\|console T device none\|phone\|tablet\|desktop". `docs` opens the docs card of the word at a 0-based line and column of a file of the folder in front. `preview` opens the preview of a console (the current one when no id is given). `device` and `reload` act on the card in focus; `send` pastes the text of the card in focus into the first console that runs Claude or Codex. |
 | `page` | `page <javascript>` | Run a line of script in the webview on screen: a click on something of an extension's page without the mouse. No `;` in it: that ends the step. |
 | `git` | `git stage [path]`, `git unstage [path]`, `git discard [path]`, `git commit <message>` | Source control. Discarding asks first. |
 | `install` | `install <publisher.name>` | Install an extension from Open VSX. |
@@ -2658,7 +2726,7 @@ keyboard. An example and `scripts/screenshot.ps1` are in "Testing the real app" 
 | `open` | `open <path>` | Show an image, video or PDF in the viewer; a path in the folder, or anywhere on the disk. |
 | `focus` | `focus page\|app` | Give the keyboard to the webview on screen, or back to the window: what clicking one or the other does. |
 | `updates` | `updates` | Look for a newer version of the app now. |
-| `resize` | `resize <width> <height>` | Resize the window, in physical pixels. |
+| `resize` | `resize <width> <height>` | Resize the window, in physical pixels, no smaller than its minimum size (`MIN_WINDOW`, logical), as a drag of its border would; winit does not hold a requested size to the minimum. |
 | `maximize` | `maximize` | Maximize the window. |
 | `trust` | `trust` | What a click on *Restricted mode* in the status bar does: ask about the first folder not trusted. |
 | `churn` | `churn` | Log what kept the app busy in the last minute as "script: churn: a in folder: written N times; ...". |
@@ -4080,11 +4148,11 @@ Configuration carries no comments either; what they said:
 
 ## Idle and redraw loop
 
-- The app draws only when something asked for a frame. Loading pages, background work and
-  scripts do not redraw at the display rate: `about_to_wait` ticks every 100 ms while one of
-  them runs and redraws on a tick only when the scan counters moved, background work is
-  active, or a script runs. `redraw` no longer asks for another frame because a page is
-  loading.
+- The app draws only when something asked for a frame. Loading pages and background work
+  do not redraw at the display rate: `about_to_wait` ticks every 100 ms while one of them
+  runs and redraws on a tick only when the scan counters moved or background work is
+  active. A script wakes the loop at its next step and draws only after a step runs.
+  `redraw` no longer asks for another frame because a page is loading.
 - Notices no longer keep the loop busy. `Extensions::next_notice_change` gives the instant
   the first one expires and `about_to_wait` waits until then.
 - The agent pulse in `ui.rs` steps at 10 Hz and asks for a repaint every 100 ms.
@@ -4095,7 +4163,10 @@ Configuration carries no comments either; what they said:
   (every frame only while the list auto-scrolls); winit sends no cursor events during an OS
   drag, so some polling is needed.
 - Background work (`poll_background` busy) still redraws at 10 Hz while it runs; it does not
-  report which of its parts changed what is shown.
+  report which of its parts changed what is shown. A script that waits does not.
+- A console that printed asks for one frame: `Consoles::poll` sets `printed` when a
+  `Terminal::poll` changed the screen, and `poll_background` redraws for it. Without it a
+  shown console stayed as it was, and kept its news mark, until something else drew.
 - The script step `frames` logs how many frames were drawn since the last one and
   the slowest of them (build and render, ms); canvas/idle-no-frames.scn and
   edit/typing-latency.scn use it.
@@ -4432,3 +4503,165 @@ before its text arrived kept its blank geometry until something else moved.
 
 The W1-D hardening stopped reading a project's `.npmrc` when the folder is not trusted, so a token or registry URL written there is never used. That also dropped the `@scope:registry=` lines, and packages of a private scope were then looked up on the public registry, which leaks the internal package names. Now `NpmConfig::read` always walks the project files; for an untrusted folder it only calls `hold_scopes`, which records each scope and its registry in `held`. `source()` answers `NoToken` for a held scope that has no trusted entry, so the hint shows "private registry" and nothing is contacted. Tokens, `registry=` and every other key in an untrusted file stay ignored.
 A project `.npmrc` line whose value cannot be used (a `${VAR}` it is not allowed to expand) is skipped and leaves an earlier token for the same registry in place, so a trusted project that writes `//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}` keeps using the token from the user's own file. Only the user's file may drop its own earlier token that way. The QA runner writes that user file (`user.npmrc` of the run) for `registry: on`, and `hints-menu-and-updates` trusts its folder first; trusting a folder reads its dependencies again.
+
+## Editor commands, auto-close and the final newline (W3-A)
+
+- **The final newline is text.** A file that ends in a line break opens with an empty last line, so the caret can reach it, type there and delete the break; `text()` joins the lines with their own endings and a file nobody touched writes back byte for byte (LF, CRLF, BOM, no final newline). `display_source()` is the body without that last break (what `share::body` gives), so the sharing code, `on_disk` and `take_in` still compare the same text; `become_text` replaces up to the end of the last real line and keeps the empty line. Tests that need a "last line" use sources without a final newline.
+- **Line commands** (`toggle_comment`, `move_lines`, `duplicate_lines`, `delete_lines`) work on the lines every caret touches, merged into blocks, and are one undo step. Their keys are commands (`toggleLineComment` Ctrl+/, `moveLinesUp/Down` Alt+Up/Down, `copyLinesUp/Down` Shift+Alt+Up/Down, `deleteLines` Ctrl+Shift+K) run before `edit_key`, like the caret commands (`Command::is_line_edit`). The comment token comes from a small extension table (`comment_for`: `//`, `#`, `--`, `REM`, `;`, `%`, and block pairs for HTML, CSS and similar); a file type without a token ignores the key. If any touched non-blank line is not commented, all get commented; otherwise all are uncommented. Alt+Down on the last real line swaps it with the empty last line, as VS Code does.
+- **Auto-close** (`type_char`, only for single typed characters, so paste and the QA `type` step never trigger it; the QA step `typed` types one character at a time). The opener adds its closer when the next character is whitespace, the end of the line or a closer; quotes also need a non-word character before them (so `don't` stays). Skip-over is stateless: typing a closer when the next character is that closer skips it if the line before the caret has an unclosed opener of that kind (for quotes: an odd count). It does not remember which closers it inserted itself. Backspace between an empty pair removes both. An opener over a selection surrounds it and keeps it selected. The setting `auto_close` turns all of it off.
+- **Undo coalescing** (`type_text`): a typed character joins the previous undo step when it continues it (same line, caret where the last insert ended, no selection, nothing saved in between, within `Editor::window` = 1 s of the previous character). It merges the last two `Change`s afterwards, so the rest of the undo code is unchanged. Moving the caret, Enter, another line, undo or redo start a new step.
+- **Settings** `tab_size` (4), `insert_spaces` (true), `trim_trailing_whitespace` (false), `insert_final_newline` (false), `auto_close` (true) live in `Prefs` and are shown under "Help while editing". `tab_size` only sets how many spaces one indent step inserts; it does not change how wide an existing tab is drawn. A file that already indents with tabs keeps tabs. Trimming and the final newline run in `Editor::tidy` just before a save writes (`tidy_for_save`, skipped for shared pages), as one undo step.
+
+## Find fixes and go to line or symbol
+
+- `Site` (`canvas-core/refs.rs`) holds `col` and `len` as `u32`, so a hit past column 65535 in a very long line is found and painted where it is.
+- `Matcher::each` no longer drops zero-width regex matches (`^`, `$`, `\b`); the regex iterator already steps past an empty match, so the search ends. `Matcher::each_display` searches the typed text of a file being edited (with its real tabs) and converts columns and lengths to display columns (`TAB_WIDTH`), so a query with a tab matches and the highlight lands on the right cells. Files that are not being edited are still searched on the repo's tab-expanded text, because their source text is not loaded.
+- `find::Cache` keeps the matches of one file (query, options, per-line hashes). A new text rescans only the lines between the common prefix and suffix of the old and new hashes and shifts the hits after them; Next and Previous reuse the cache while `holds` says the text is the same revision. At most `MOST_HITS` (100000) hits are kept per file.
+- `ui/goto.rs`: the quick open box takes a prefix. `:12` or `:12:5` goes to a line (past the end goes to the last line), `@name` to a symbol of the file in front, `#name` to a symbol of the folder (empty `#` lists nothing). Choosing a row sends `Action::FlyToSite`, which flies the camera to the site. Keys: Ctrl+G (`goToLine`), Ctrl+Shift+O (`goToSymbol`), Ctrl+T (`goToSymbolInFolder`); they open the box with the prefix typed. The file in front is the focused tab, else the file being edited, else the selected node.
+
+## Change markers and red import cycles
+
+- `ui/markers.rs` keeps up to five markers (one per page and file, five seconds each). They are fed where changes already arrive: `disk_looks_of` (every watched write that is not skipped) and `poll_agents` (an assistant editing, once per `moved` count). Nothing scans files per frame.
+- `agents_view` (once per frame) drops the ended markers and puts the screen rectangle of each live marker's card in `Markers::cards`. The drawing shows a chip for a card that is wholly off the canvas, on the nearest edge, and a click is `Action::FlyToPath`. The app's wake time takes `Markers::next_expiry`, so the arrow goes away without any continuous redraw.
+- The toggle "Import cycles in red" (`DepFilters::cycles`, script `deps cycles on|off`) draws every edge that is in an import cycle with the theme colour `dep_cycle`, besides the selection's edges. Past `BUNDLE_FROM` edges they are bundled per folder as before; a bundle in a folder-level cycle (A imports B and B imports A, from `canvas_core::deps::bundle`) is red and carries the count tick even when it is a single edge.
+
+## Classes lens and the altered-view pill (W3-D)
+
+- **The lens is a diff without changes.** `canvas_core::lens` picks the lines a
+  card keeps (type headers, fields, methods; members marked `+ # ~ -` by
+  dialect) and folds the rest into `··· N lines ···` rows. `Repo::lensed_file`
+  builds the shown file from the symbols already found (no new analysis; only
+  the small shown text is tokenised) and `Page::sync_diff` stores it in
+  `page.diffs` as a `Diffed` whose `classes` holds a `ClassesView` with the real
+  `SourceFile`. Row mapping, clicks, folds and the minimap then work through the
+  diff code unchanged; `diff_side` and `change_rows` ignore lens entries.
+- **Putting the file back is a swap.** `Repo::put_file` swaps the real file in
+  again (no re-read, no re-analysis) and queues the reindex. Opening an editor
+  on a lensed card drops its lens entry first, so the editor sees the whole file
+  and the card stays unfolded while it is open.
+- **Bounded per sync.** Lensing runs at most `CLASSES_BUDGET` (8 ms) per
+  `sync_diff`, resumes from `classes_from` and keeps `diff_stale` set until all
+  files are done; it never sets `frame_wanted`. The log says
+  `classes lens: on, N files …` once the pass ends and `classes lens: off` when
+  it is turned off.
+- **Overlay.** `overlay::classes_marks` draws kind bars (types, methods, fields)
+  and visibility marks for at most 1500 visible rows; zoomed out it shows only
+  type names (at most 300). Both walk visible cards only.
+- **Limits.** Files a diff is showing keep the diff; a lensed file with a git
+  change loses its hunk marks while the lens is on; files where nothing is kept
+  stay whole; a multi-line signature shows its first line.
+- **The pill** (`ui/pill.rs`) sits bottom-right over the canvas, lists every
+  option that makes the canvas show less (only changed, classes lens, only
+  connected, folded diffs, hidden files, hidden relation kinds, hidden link
+  kinds), each with an x, and glows 1.5 s when one turns on. It logs
+  `altered view: <keys>` when the list changes. Search-only joins it once it
+  exists.
+
+## First run, recent folders and unsaved-edit safety
+
+- **Welcome card** (`ui/welcome.rs`): drawn on the canvas, as an egui `Area`, only while no folder is open (`pages.get(active)` is `None`). The last ten folders come from `Session::recent` (`session::remember_recent`, newest first, no repeats); a first start after the upgrade seeds it from `workspace`. A guest's copy of a shared folder is taken off the list as soon as it opens (`Event::FolderReady`), as it is off `workspace`: the copy is deleted when the session ends. The same list is in the command palette as "File: Open Recent: name". `Action::OpenRecent` on a folder that is gone drops it from the list and shows a notice.
+- **Hot exit** (`backup.rs`, `app/hot_exit.rs`): every 2 s, for each dirty editor whose `rev` changed since its last write, `data_dir/backup/<fnv1a of the path>.txt` is written with `write_atomic`: line 1 is JSON (`path`, `base` = FNV-1a of the editor's `on_disk` text), the rest is the editor text exactly as it would be saved. A backup is removed as soon as its editor is no longer dirty (saved, discarded, folder closed), tracked in `HotExit::written`.
+- **Quit** no longer asks about unsaved files: `confirm_exit` writes every backup and lets the app close (`Asked::Exit` is gone). With autosave on, an autosave still waiting for its 700 ms of quiet (`typed`) is done first, so text typed or undone just before quitting reaches the file as it would have a moment later. The next start offers `Asked::Restore` (Restore / Discard / Later) once per folder, when the folder is read and no other question is on screen. A backup whose text equals the file is deleted; one for a file that no longer exists, or a folder that is not open, is left alone. Restore opens the editor, `become_text`, and the file is dirty again; nothing is written to the file until the user saves.
+- **External change** with unsaved edits: when the text of the other program cannot be merged (`Editor::take_in` returns `None`: the line ranges changed by the other program and by the unsaved edits, both against the text on disk, intersect (`TextOp::same_lines_as`; an insertion at a line boundary touches the line it starts, neighbouring lines do not intersect and still merge quietly), or the disk text is not valid UTF-8, which is then read lossily for Compare), `Asked::DiskChanged` offers Keep mine, Take disk (as "Take theirs" of the save-time question) and Compare. Compare brings the folder to the front and shows the file's diff card with the unsaved text against the text on disk (`Page::focus_compare`, turned into an old/new pair by sync_diff and dropped once the editor is no longer dirty); the file stays marked as changed under, so saving still asks before overwriting. `ui::Answer::Third` is the third button's answer.
+- Backups hold user code: they live only in the data folder and are deleted on save or discard.
+
+## Web page cards (W3-G)
+
+`web_card.rs` holds what a web page card is (`WebCard`, `WebCards`: the
+cards of a folder's canvas and their trail, saved in the session with the
+page), the pure rules (which cards are live, where a child goes, tidying a
+trail, which addresses load, the snapshot key) and the snapshot cache
+(`Snapshots`). `app/web.rs` runs them each frame; `ui/web_card.rs` paints the
+cards, the trail curves and the header buttons; `webview.rs` owns the
+WebView2 of a live card (handles `web-page:<page id>:<card id>`).
+
+- **Live or a picture.** At most one card is live (two with "Two live pages"
+  in Settings): the one in focus, else the one nearest the middle of the
+  canvas, whose page is at least `LIVE_CARD` big on screen. The live card's
+  WebView2 is placed like the media player: cut at the canvas edge and under
+  floating UI, hidden when off screen or too small. Every other card shows a
+  picture. A card that is not drawn costs nothing: no view, no texture, no
+  timer. Ten cards with none live leave the idle frames as they were.
+- **Pictures.** `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` into a DIB, 1.2 s
+  after a page finishes loading and again when the card stops being live, if
+  the whole page was on screen and nothing covered it but the card's own resize
+  grip, which is always cut out of the bottom-right corner of a live page
+  (`only_its_corner`: holes up to 48 px square touching that corner). The page itself is never
+  asked (no IPC bridge, so not `ASK_STILL` as the other webviews do). Saved as
+  PNG in `<data dir>/web-snapshots/<FNV-1a of the address>.png`, read on a
+  thread when a card first shows, at most `KEPT_PICTURES` textures kept.
+  A blank (all one colour) capture is dropped.
+- **Sandbox.** Web cards share their own WebView2 user-data folder
+  (`<data dir>/web-pages`), apart from the extensions' webviews: no
+  `window.ipc`, no `ccres:` protocol, no extension scripts. Downloads and
+  permission requests (camera, microphone, location, notifications…) are
+  refused and logged; `alert`, `confirm`, `prompt`, `print` and the page's
+  context menu do nothing. Only `http`, `https` and `about:blank` load. Titles
+  and addresses are plain text, cut to `TITLE_CHARS` / `URL_CHARS`; an address
+  over 8 KiB is ignored.
+- **Links.** Once a page has loaded, a link it follows (or a `_blank` window)
+  opens a child card to the right of it, below the children it already has,
+  joined by a curve (`canvas_render::curve`); the page stays where it was.
+  "Follow links here" (per card, header pin or menu; the default for new cards
+  in Settings) lets the card navigate instead. Ctrl+click on a link of a page
+  opens the OS browser. An http(s) link in an extension's page or a markdown
+  preview opens a web card on the folder in front; Ctrl+click keeps the OS
+  browser.
+- **Trail tools** (right-click menu of a card and the palette, on the card in
+  focus): Fit trail, Tidy trail (children in a column to the right of their
+  parent, recursively), Close branch (the card and all below it), Close
+  children. There is no history panel.
+- **Other systems.** Without WebView2 (`cfg(not(windows))`) no card is ever
+  live: the card shows its last picture or its address, and the header's
+  "Open in the browser" opens the OS browser.
+- **Known limits.** The wheel over a live page scrolls the page, not the
+  canvas. A form that posts opens its address as a GET child card (the body is
+  lost). `beforeunload` prompts are not shown. No favicon is fetched (it would
+  be a request outside the sandboxed view); the header shows a globe. A card
+  that stops being live closes its view, so coming back reloads the page.
+
+
+## Docs, local previews and page text for an assistant (W3-H)
+
+Three more things a web card can be, all built on the cards of W3-G
+(`web_card.rs`: `Pin`, `Device`, `pinned_place`, `page_text`, `for_assistant`,
+`reloads_for`, `assistant_of`; `docs.rs`: the address rules).
+
+- **Open docs.** Right-click a word of a file card (or a dependency line of a
+  `Cargo.toml` or `package.json`) and "Open docs for …" opens a web card to the
+  right of the file card, joined to it by a curve; a second one for the same
+  file and address is brought into focus instead. Addresses: `docs.rs`
+  (`<crate>/latest/<crate>/?search=<symbol>`, `std`, `core` and `alloc` on
+  doc.rust-lang.org), `npmjs.com/package/<name>` (scoped names too) for an
+  import or a dependency, and an MDN search for names of web platform in
+  JS, TS, HTML and CSS. A name or symbol that is not ASCII is never put in an
+  address. The card keeps `pin: File(path)` and is saved with the page, so it
+  returns as a picture until focused. It does not guess: a lowercase word that
+  is not a crate path in a Rust file gives no entry.
+- **Localhost preview.** `term.rs` looks for `http://localhost:PORT` and
+  `http://127.0.0.1:PORT` in what the shell prints with the same byte scan as
+  the cursor and device asks. `TAIL` is 40 bytes so an address split across two
+  chunks is found; an address counts when the byte after its port arrived in
+  the newest chunk, so it is reported once. The console header then shows a
+  globe button ("Open preview card"); the card is pinned to the console
+  (`Pin::Console`), starts as a phone (390x700 css pixels) and has phone,
+  tablet (820x760) and desktop (1280x760) buttons and a reload button. The
+  world size follows the zoom so the css size is what the buttons say.
+- **Auto reload.** A change the watcher reports under the folder (not under
+  `target`, `node_modules`, `.git`, `.hawk`, `.next`) arms a 500 ms deadline;
+  when it passes, each preview reloads unless its console printed something in
+  the last 500 ms (a build still running), in which case it waits another
+  500 ms. A preview that is only a picture reloads when it is shown live.
+- **Send to an assistant.** "Send the page text to <console>" in the menu of a
+  live web card reads `document.body.innerText` (capped at 200 KB, controls
+  removed) and pastes `Page: <address>` and the text into a console whose
+  running command is `claude` or `codex`, as a bracketed paste (escape and
+  carriage return characters removed) and never followed by Enter, so the
+  person reads and sends it. The consoles do not offer a send call, so this is
+  the existing input path of the console. A curve joins the page card to the
+  console header until either goes. Text only: no screenshot, no account, no
+  MCP.
+- **Scripts.** `web docs <path> <line> <col>`, `web preview [tab]`,
+  `web device phone|tablet|desktop`, `web reload`, `web send`; `web report`
+  adds "script: web pin of card N is …". QA: `console/localhost-preview.scn`,
+  `agents/send-page-to-assistant.scn`.

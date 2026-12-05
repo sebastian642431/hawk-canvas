@@ -22,6 +22,7 @@ pub enum Step {
     Lens(String),
     Versions(String),
     Tree(String),
+    Web(String),
     Answer(String),
     Open(String),
     Focus(String),
@@ -30,6 +31,7 @@ pub enum Step {
     Palette(String),
     Edit(String),
     Type(String),
+    Typed(String),
     Key(String),
     Caret(usize, usize),
     Press(String),
@@ -65,6 +67,7 @@ pub enum Step {
     Files(String),
     Tool(String),
     Touch(String),
+    Rewrite(String),
     Remove(String),
     Renamed(String),
     Page(String),
@@ -77,6 +80,7 @@ pub enum Step {
     Share(String),
     Workspace(String),
     Agent(String),
+    Plan(String),
     Menu(f32, f32),
     Interface,
     Minimize(bool),
@@ -130,6 +134,7 @@ fn parse_step(text: &str) -> Option<Step> {
         "lens" => Step::Lens(arg.into()),
         "versions" => Step::Versions(arg.into()),
         "tree" => Step::Tree(arg.into()),
+        "web" => Step::Web(arg.into()),
         "answer" => Step::Answer(arg.into()),
         "open" => Step::Open(arg.into()),
         "focus" => Step::Focus(arg.into()),
@@ -141,6 +146,7 @@ fn parse_step(text: &str) -> Option<Step> {
         "palette" => Step::Palette(arg.into()),
         "edit" => Step::Edit(arg.into()),
         "type" => Step::Type(arg.into()),
+        "typed" => Step::Typed(arg.into()),
         "key" => Step::Key(arg.into()),
         "press" => Step::Press(arg.into()),
         "caret" => {
@@ -174,6 +180,7 @@ fn parse_step(text: &str) -> Option<Step> {
         "files" => Step::Files(arg.into()),
         "tool" => Step::Tool(arg.into()),
         "touch" => Step::Touch(arg.into()),
+        "rewrite" => Step::Rewrite(arg.into()),
         "remove" => Step::Remove(arg.into()),
         "renamed" => Step::Renamed(arg.into()),
         "page" => Step::Page(arg.into()),
@@ -185,6 +192,7 @@ fn parse_step(text: &str) -> Option<Step> {
         "share" => Step::Share(arg.into()),
         "workspace" => Step::Workspace(arg.into()),
         "agent" => Step::Agent(arg.into()),
+        "plan" => Step::Plan(arg.into()),
         "part" => Step::Part(arg.into()),
         "interface" => Step::Interface,
         "minimize" => Step::Minimize(true),
@@ -229,7 +237,8 @@ fn parse_step(text: &str) -> Option<Step> {
 impl Script {
     pub fn parse(text: &str) -> Script {
         let mut steps = VecDeque::new();
-        for part in text.split(';').filter(|p| !p.trim().is_empty()) {
+        let separator = if text.contains('\n') { '\n' } else { ';' };
+        for part in text.split(separator).filter(|p| !p.trim().is_empty()) {
             match parse_step(part) {
                 Some(s) => steps.push_back(s),
                 None => log::warn!("script: ignoring unknown step '{}'", part.trim()),
@@ -298,6 +307,15 @@ mod tests {
         assert_eq!(
             s.steps,
             vec![Step::Tab(2), Step::FileTab("open src/a b.rs".into()), Step::FileTab("canvas".into())]
+        );
+    }
+
+    #[test]
+    fn steps_on_lines_keep_their_semicolons() {
+        let s = Script::parse("wait 10\r\nconsole node -e \"for(let i=0;i<2;i++)f()\"\n\nquit\n");
+        assert_eq!(
+            s.steps,
+            vec![Step::Wait(10), Step::Console("node -e \"for(let i=0;i<2;i++)f()\"".into()), Step::Quit]
         );
     }
 }

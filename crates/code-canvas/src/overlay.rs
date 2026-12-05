@@ -201,6 +201,7 @@ struct DepPen<'a> {
     marks: &'a mut Vec<DepMark>,
     scale: f32,
     groups: Option<&'a [u32]>,
+    cycle_color: Option<u32>,
 }
 
 impl DepPen<'_> {
@@ -218,6 +219,7 @@ impl DepPen<'_> {
                 }
                 let (Some(a), Some(b)) = (anchor(e.from, e.line), anchor(e.to, 0)) else { continue };
                 let stroke = Stroke { dashed: dashed(e), arrow };
+                let color = self.cycle_color.filter(|_| r.deps.in_cycle(e)).unwrap_or(color);
                 push_edge(self.out, a, b, color, edge_width(1, self.scale), stroke);
                 done.edges += 1;
                 done.curves += 1;
@@ -240,8 +242,11 @@ impl DepPen<'_> {
             let a = if from.is_dir() { box_end(from.rect, mb) } else { ma };
             let z = if to.is_dir() { box_end(to.rect, ma) } else { mb };
             let stroke = Stroke { dashed: b.cyclic, arrow };
+            let red = self.cycle_color.filter(|_| b.cyclic);
+            let color = red.unwrap_or(color);
             push_edge(self.out, a, z, color, edge_width(b.count, self.scale), stroke);
-            if b.count > 1 && (from.is_dir() || to.is_dir()) && self.marks.len() < MAX_DEP_MARKS {
+            let folders = from.is_dir() || to.is_dir();
+            if (b.count > 1 || red.is_some()) && folders && self.marks.len() < MAX_DEP_MARKS {
                 self.marks.push(DepMark { at: curve_point(a, z, 0.5), count: b.count, color: with_alpha(color, 1.0) });
             }
             done.edges += b.count as usize;
@@ -262,10 +267,13 @@ pub fn build_curves(page: &mut Page, filters: &RelFilters, deps: &DepFilters, sc
     let min_size = GROUP_PX * scale / 2f32.powf(step as f32 / 2.0);
     let mut marks = Vec::new();
     let mut bundled = false;
-    if deps.all {
-        let edges: Vec<&Edge> = r.deps.edges.iter().filter(|e| deps.kinds[e.kind.index()]).collect();
+    let cycle_color = deps.cycles.then(|| with_alpha(theme::get().dep_cycle, 0.9));
+    if deps.all || deps.cycles {
+        let every = deps.all;
+        let edges: Vec<&Edge> =
+            r.deps.edges.iter().filter(|e| deps.kinds[e.kind.index()] && (every || r.deps.in_cycle(e))).collect();
         let groups = (edges.len() > BUNDLE_FROM).then(|| r.layout.groups(min_size, page.selected));
-        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref() };
+        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref(), cycle_color };
         let color = with_alpha(theme::get().dep_out, 0.35);
         bundled |= pen.draw(r, &edges, color, MAX_DEP_CURVES).bundled;
     }
@@ -273,7 +281,7 @@ pub fn build_curves(page: &mut Page, filters: &RelFilters, deps: &DepFilters, sc
         let (outgoing, incoming) = crossing(r, node, deps);
         let total = outgoing.len() + incoming.len();
         let groups = (total > BUNDLE_FROM).then(|| r.layout.groups(min_size, Some(node)));
-        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref() };
+        let mut pen = DepPen { out: &mut out, marks: &mut marks, scale, groups: groups.as_deref(), cycle_color };
         let colors = theme::get();
         let went = pen.draw(r, &outgoing, with_alpha(colors.dep_out, 0.7), MAX_DEP_CURVES);
         let came = pen.draw(r, &incoming, with_alpha(colors.dep_in, 0.7), MAX_DEP_CURVES - went.curves);
@@ -329,7 +337,7 @@ fn body_rects(repo: &Repo, layout: &Layout, sym: SymRef) -> Vec<Rect> {
 
 fn site_rects(layout: &Layout, site: &Site) -> Vec<Rect> {
     match layout.file_node.get(site.file as usize).copied().filter(|&node| node != NONE) {
-        Some(node) => layout.nodes[node as usize].cell_rects(site.line, site.col as u32, site.len as u32),
+        Some(node) => layout.nodes[node as usize].cell_rects(site.line, site.col, site.len),
         None => Vec::new(),
     }
 }
@@ -616,6 +624,105 @@ pub fn lens_place(above: Option<&str>, line: &str, cols: u32, shown: u32) -> Len
         Some(above) if end_of(above) <= indent => LensAt::Above(indent),
         Some(above) if end_of(above) + 2 + cols <= shown => LensAt::Above(end_of(above) + 2),
         _ => LensAt::After(end_of(line) + 3),
+    }
+}
+
+const MAX_CLASS_MARKS: usize = 1500;
+const MAX_TYPE_NAMES: usize = 300;
+
+fn classes_marks(page: &Page, view: View, world: &Rect, s: f32, out: &mut CanvasOverlay) {
+    use canvas_core::lens::Part;
+    let PageState::Ready(r) = &page.state else { return };
+    if !page.classes {
+        return;
+    }
+    let (layout, z) = (&r.layout, view.zoom);
+    let t = theme::get();
+    let line_px = z * LINE_H;
+    let seen = world.expand(LINE_H * 2.0);
+    let color_of = |part: Part| match part {
+        Part::Type => Some(t.tok_type),
+        Part::Method | Part::Function => Some(t.tok_function),
+        Part::Field => Some(t.tok_number),
+        Part::Fold | Part::Blank => None,
+    };
+    let (mut marks, mut names) = (0usize, 0usize);
+    for (fi, n) in visible_files(layout, world) {
+        let Some(classes) = page.classes_view(&n.rel_path) else { continue };
+        let lines = r.repo.files[fi].line_count();
+        if line_px >= 2.5 {
+            let tinted = page.git.as_ref().is_some_and(|git| git.change(&n.rel_path).is_some());
+            let size = (line_px * 0.8).round();
+            let bar = (2.0 * s / z).min(CARD_PAD * 0.5);
+            for (_, rows) in n.visible_lines(&seen, lines) {
+                for row in rows {
+                    let Some(at) = classes.rows.get(row) else { continue };
+                    if marks >= MAX_CLASS_MARKS {
+                        return;
+                    }
+                    let rects = n.line_rects(row as u32..row as u32 + 1);
+                    let Some(rect) = rects.first().copied() else { continue };
+                    let Some(color) = color_of(at.part) else {
+                        if at.part == Part::Fold && !tinted {
+                            out.under.push(RectInstance::new(rect, with_alpha(t.ui_text_dim, 0.08), 0, 0.0, 0.0));
+                        }
+                        continue;
+                    };
+                    marks += 1;
+                    if at.part == Part::Type {
+                        out.under.push(RectInstance::new(rect, with_alpha(t.tok_type, 0.07), 0, 0.0, 0.0));
+                    }
+                    let edge = Rect::new(rect.x - CARD_PAD * 0.5 - bar * 0.5, rect.y, bar, rect.h);
+                    out.over.push(RectInstance::new(edge, with_alpha(color, 0.85), 0, 0.0, 0.0));
+                    let Some(vis) = at.vis.filter(|_| line_px >= LENS_MIN_PX) else { continue };
+                    let col = at.col as u32;
+                    let cell = n.cell_rect(row as u32, col.saturating_sub(2), 1);
+                    let x = if col >= 2 { cell.x } else { cell.x - CHAR_W * 1.6 };
+                    let p = view.to_screen([x, cell.y]);
+                    out.labels.push(OwnedLabel {
+                        text: vis.mark().to_string(),
+                        left: p[0],
+                        top: p[1] + (line_px - size * 1.25) * 0.5,
+                        size,
+                        color,
+                        max_w: CHAR_W * z * 2.0,
+                        bold: true,
+                    });
+                }
+            }
+            continue;
+        }
+        let card = view.to_screen([n.rect.x, n.rect.y]);
+        let (card_w, card_h) = (n.rect.w * z, n.rect.h * z);
+        let size = (11.0 * s).round();
+        if card_w < 40.0 * s || card_h < size * 1.5 {
+            continue;
+        }
+        let mut last = f32::MIN;
+        for (row, name) in &classes.types {
+            if names >= MAX_TYPE_NAMES {
+                return;
+            }
+            let cell = n.cell_rect(*row, 0, 1);
+            if !cell.intersects(&seen) {
+                continue;
+            }
+            let top = view.to_screen([cell.x, cell.y])[1].max(last + size * 1.3);
+            if top + size > card[1] + card_h {
+                break;
+            }
+            names += 1;
+            last = top;
+            out.labels.push(OwnedLabel {
+                text: name.clone(),
+                left: card[0] + 4.0 * s,
+                top,
+                size,
+                color: t.tok_type,
+                max_w: card_w - 8.0 * s,
+                bold: true,
+            });
+        }
     }
 }
 
@@ -1386,6 +1493,7 @@ pub fn build(
     if z * LINE_H >= LENS_MIN_PX {
         code_lenses(page, view, &world, s, ext, text, &mut out);
     }
+    classes_marks(page, view, &world, s, &mut out);
 
     let mut chips: Vec<Chip> = Vec::new();
     let mut seen_bodies = HashSet::new();

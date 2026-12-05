@@ -1,0 +1,30 @@
+title: A web page opens as a card: live while it is in focus and big enough, a picture once the camera zooms away, and both are there again after a restart
+folders: rust-small
+web: on
+expect-log: a web page opens as card 1$
+expect-log: a web page is live: web-page:\d+:1$
+expect-log: a web page loaded in web-page:\d+:1$
+expect-log: a web page snapshot was stored for web-page:\d+:1$
+expect-log: a web page stops being live: web-page:\d+:1$
+expect-log: script: web card 1 of folder 0 parent None live snapshot saved follow false url http://127\.0\.0\.1:\d+/index\.html title "QA page one"$
+expect-log: script: web card 1 of folder 0 parent None picture snapshot saved follow false url http://127\.0\.0\.1:\d+/index\.html title "QA page one"$
+forbid-log: a web page snapshot was not saved
+again-expect-log: script: web card 1 of folder 0 parent None \w+ snapshot saved follow false url http://127\.0\.0\.1:\d+/index\.html title "QA page one"$
+
+wait 3000
+web open {WEB}/index.html
+wait 4500
+mark live
+web report
+zoom 0.08
+wait 1500
+mark picture
+web report
+wait 500
+quit
+=== again
+wait 3500
+mark again
+web report
+wait 500
+quit

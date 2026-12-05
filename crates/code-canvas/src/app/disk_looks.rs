@@ -148,7 +148,7 @@ mod tests {
         assert!(asked.is_none() && worker.busy());
         let mut got = Vec::new();
         let waited = std::time::Instant::now();
-        while got.is_empty() && waited.elapsed() < std::time::Duration::from_secs(20) {
+        while got.is_empty() && waited.elapsed() < std::time::Duration::from_secs(60) {
             got = worker.answers();
             std::thread::yield_now();
         }

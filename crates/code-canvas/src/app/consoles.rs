@@ -227,6 +227,7 @@ impl App {
                 };
                 self.ui.show(card_panel(card));
             }
+            ConsoleOp::Preview(tab) => self.console_preview(tab),
             ConsoleOp::Profiles => {
                 let id = self.console_at_hand();
                 let card = self.ui.console.tab(id).map_or(MAIN, |tab| tab.card);
