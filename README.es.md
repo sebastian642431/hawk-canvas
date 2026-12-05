@@ -14,6 +14,8 @@ muy grandes. Código abierto: cualquiera puede aportar.
 
 > Read in English: [README.md](README.md)
 
+<p align="center"><img src="docs/screenshot.png" alt="Hawk Canvas mostrando su propio código: las curvas de un struct a los 112 lugares que lo usan, con el panel de símbolos abierto"></p>
+
 ## Qué hace
 
 - **Lienzo**: carpetas como cajas anidadas, archivos como tarjetas; cinco niveles de

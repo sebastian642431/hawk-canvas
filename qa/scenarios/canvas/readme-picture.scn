@@ -1,0 +1,16 @@
+title: The README's picture (docs/screenshot.png is its readme.png): Hawk Canvas on its own source, SourceFile selected with the curves to where it is used
+folders: hawk-canvas
+limit: 120
+expect-log: script: Select\("SourceFile"\)
+
+resize 1600 1000
+wait 6000
+goto crates/canvas-core
+wait 2000
+select SourceFile
+wait 1000
+right symbols
+wait 2000
+mark readme
+wait 1500
+quit

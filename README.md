@@ -12,6 +12,8 @@ and [egui](https://github.com/emilk/egui). Built to stay fast on very large repo
 
 > Leer en español: [README.es.md](README.es.md)
 
+<p align="center"><img src="docs/screenshot.png" alt="Hawk Canvas showing its own source: the curves from one struct to the 112 places that use it, with the symbols panel open"></p>
+
 ## What it does
 
 **Canvas**
